@@ -9,8 +9,19 @@ public protocol HermesSpeechService: Sendable {
     func voiceProviders() async throws -> VoiceProviderCatalog
     func synthesizeVoice(_ request: VoiceSynthesisRequest) async throws -> Data
     func cancelVoiceSynthesis(sessionID: String, requestID: String) async throws
+    /// Streamed synthesis, for an engine whose catalog entry says it streams. Adapters without it
+    /// inherit the default, which throws `SpeechStreamUnsupported` so callers use `synthesizeVoice`.
+    func streamVoice(_ request: VoiceSynthesisRequest) async throws -> VoiceAudio
+    /// Choose the engine and voice that power the Omni voice on every device (nil = the server's default).
+    func setOmniVoice(engineID: String?, voiceID: String?) async throws -> OmniVoiceSetting
 }
+/// Thrown by services that cannot change the Omni voice (fakes, older adapters).
+public struct OmniVoiceSettingUnsupported: Error, Sendable { public init() {} }
+/// Thrown by services that cannot stream; the provider falls back to buffered speech.
+public struct SpeechStreamUnsupported: Error, Sendable { public init() {} }
 public extension HermesSpeechService {
+    func streamVoice(_ request: VoiceSynthesisRequest) async throws -> VoiceAudio { throw SpeechStreamUnsupported() }
+    func setOmniVoice(engineID: String?, voiceID: String?) async throws -> OmniVoiceSetting { throw OmniVoiceSettingUnsupported() }
     /// Reference adapters retain their identity; value adapters should expose
     /// the identity of their stable authenticated transport.
     var speechServiceIdentity: ObjectIdentifier { ObjectIdentifier(self as AnyObject) }
@@ -20,11 +31,19 @@ extension LiveOmniService: HermesSpeechService {
     public func voiceProviders() async throws -> VoiceProviderCatalog { try await client.voiceProviders() }
     public func synthesizeVoice(_ request: VoiceSynthesisRequest) async throws -> Data { try await client.synthesizeVoice(request) }
     public func cancelVoiceSynthesis(sessionID: String, requestID: String) async throws { try await client.cancelVoiceSynthesis(sessionID: sessionID, requestID: requestID) }
+    public func streamVoice(_ request: VoiceSynthesisRequest) async throws -> VoiceAudio { try await client.streamVoice(request) }
+    public func setOmniVoice(engineID: String?, voiceID: String?) async throws -> OmniVoiceSetting { try await client.setOmniVoice(engineID: engineID, voiceID: voiceID) }
 }
 
 public enum ReplySpeechRendering: Sendable {
     case systemVoice(String)
     case encodedAudio(Data)
+    /// Live mono s16le PCM from the Studio. Whoever drops it unplayed calls `discard()`.
+    case streamedPCM(PCMVoiceStream)
+    /// Releases a stream that will not be played. No effect on other renderings.
+    public func discard() {
+        if case .streamedPCM(let stream) = self { stream.cancel() }
+    }
 }
 /// A new local model adapter can implement this seam without changing sessions or playback.
 /// Local Apple and authenticated paired-server adapters share playback ownership.
@@ -37,20 +56,31 @@ public struct AppleReplySpeechProvider: ReplySpeechProvider {
 }
 public struct HermesReplySpeechProvider: ReplySpeechProvider {
     private let providerID: String
+    private let format: VoiceEngineFormat
     private let service: any HermesSpeechService
     private let sessionID: String
     private let voiceID: String
     private let diagnostic: @Sendable (VoiceDiagnosticEvent) -> Void
-    public init(service: any HermesSpeechService, sessionID: String, voiceID: String, providerID: String = "hermes-edge", diagnostic: @escaping @Sendable (VoiceDiagnosticEvent) -> Void = VoiceDiagnostics.record) {
-        self.providerID = providerID; self.service = service; self.sessionID = sessionID; self.voiceID = voiceID; self.diagnostic = diagnostic
+    private let streams: Bool
+    /// `format` is the engine's catalog entry: its audio type, limits and whether it streams.
+    /// `streams` asks for streamed PCM; it applies only when the engine streams audio this
+    /// device's player accepts. Off, rendering is buffered.
+    public init(service: any HermesSpeechService, sessionID: String, voiceID: String, providerID: String, format: VoiceEngineFormat, diagnostic: @escaping @Sendable (VoiceDiagnosticEvent) -> Void = VoiceDiagnostics.record, streams: Bool = false) {
+        self.providerID = providerID; self.format = format; self.service = service; self.sessionID = sessionID; self.voiceID = voiceID; self.diagnostic = diagnostic
+        self.streams = streams && Self.playsStream(of: format)
+    }
+    /// Whether this device's player can play the engine's stream (it plays one sample rate).
+    public static func playsStream(of format: VoiceEngineFormat) -> Bool {
+        format.streams && format.sampleRate == OmniVoiceStream.sampleRate && format.maxStreamBytes <= OmniVoiceStream.maxBytes
     }
     public func render(_ text: String) async throws -> ReplySpeechRendering {
         let requestID = UUID().uuidString
-        let request = VoiceSynthesisRequest(sessionID: sessionID, requestID: requestID, providerID: providerID, voiceID: voiceID, text: text)
+        let request = VoiceSynthesisRequest(sessionID: sessionID, requestID: requestID, providerID: providerID, voiceID: voiceID, text: text, format: format)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             diagnostic(.synthesisStarted)
             do {
+                if streams, let rendering = try await stream(request) { return rendering }
                 let data = try await service.synthesizeVoice(request)
                 try Task.checkCancellation()
                 diagnostic(.synthesisFinished)
@@ -65,6 +95,33 @@ public struct HermesReplySpeechProvider: ReplySpeechProvider {
         } onCancel: {
             Task { try? await service.cancelVoiceSynthesis(sessionID: sessionID, requestID: requestID) }
         }
+    }
+    /// The streamed attempt. Nil means "use the buffered route with the same
+    /// request": an old server (404/405) or a service that cannot stream. Any
+    /// other error is rethrown, so busy/hard/transient handling is unchanged.
+    private func stream(_ request: VoiceSynthesisRequest) async throws -> ReplySpeechRendering? {
+        let audio: VoiceAudio
+        do { audio = try await service.streamVoice(request) }
+        catch where Self.streamUnavailable(error) && !Task.isCancelled {
+            diagnostic(.streamFellBackToBuffered)
+            return nil
+        }
+        switch audio {
+        case .pcm(let stream):
+            if Task.isCancelled { stream.cancel(); throw CancellationError() }
+            diagnostic(.streamStarted)
+            return .streamedPCM(stream)
+        case .encoded(let data):
+            try Task.checkCancellation()
+            diagnostic(.streamFellBackToBuffered)
+            diagnostic(.synthesisFinished)
+            return .encodedAudio(data)
+        }
+    }
+    private static func streamUnavailable(_ error: Error) -> Bool {
+        if error is SpeechStreamUnsupported { return true }
+        if let error = error as? PrismError, let status = error.httpStatus { return status == 404 || status == 405 }
+        return false
     }
 }
 /// Only fixed categories reach the event trace. Server details, raw errors and
@@ -91,47 +148,88 @@ enum SynthesisFailureDiagnostic {
         return .synthesisOtherFailure
     }
 }
-public typealias HermesEdgeReplySpeechProvider = HermesReplySpeechProvider
+/// How narration reacts to a failed synthesis. `busy` (429 `voice_busy`, the
+/// per-device in-flight limit) is retried once. `hard` means the voice is gone
+/// for now (503 `voice_unavailable`, unauthorized, unreachable, invalid audio), so
+/// the rest of the turn uses Apple. Anything else falls back for that passage only.
+public enum SynthesisFailureKind: Sendable, Equatable {
+    case busy, hard, transient
+    public static func of(_ error: Error) -> SynthesisFailureKind {
+        if let error = error as? PrismError {
+            if error.httpStatus == 429 { return error.serverCode == "voice_busy" ? .busy : .transient }
+            if error.httpStatus == 503, error.serverCode == "voice_unavailable" { return .hard }
+            switch error {
+            case .notSignedIn, .signedOut, .unauthorized, .forbidden, .unreachable, .decoding: return .hard
+            default: return .transient
+            }
+        }
+        if let error = error as? URLError {
+            switch error.code {
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: return .hard
+            default: return .transient
+            }
+        }
+        return .transient
+    }
+}
 
+/// What this DEVICE decides about reply speech. Which engine and voice speak is one server
+/// setting for every device ("Omni voice is powered by…"), not kept here.
 @MainActor @Observable public final class ReplySpeechPreferences {
-    public enum Provider: String, CaseIterable, Sendable { case apple, hermesEdge = "hermes-edge", kokoro = "kokoro-local" }
-    public var provider: Provider { didSet { defaults.set(provider.rawValue, forKey: "omni.replySpeech.provider") } }
-    public var edgeVoiceID: String? { didSet { defaults.set(edgeVoiceID, forKey: "omni.replySpeech.edgeVoice") } }
-    public var kokoroVoiceID: String { didSet { defaults.set(kokoroVoiceID, forKey: "omni.replySpeech.kokoroVoice") } }
+    /// Speak with this device's Apple voice only; no reply text is sent for speech.
+    public var appleOnly: Bool { didSet { defaults.set(appleOnly, forKey: "omni.replySpeech.appleOnly") } }
+    /// Experimental streamed speech, for an engine that streams. Off by default; off, the stream route is never called.
+    public var streamsAudio: Bool { didSet { defaults.set(streamsAudio, forKey: "omni.voice.streamsAudio") } }
     private let defaults: UserDefaults
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        // Prefer Kokoro for new installations. Preserve every explicit choice,
-        // including Apple and its independent downloaded-voice identifier.
-        provider = defaults.string(forKey: "omni.replySpeech.provider").flatMap(Provider.init(rawValue:)) ?? .kokoro
-        edgeVoiceID = defaults.string(forKey: "omni.replySpeech.edgeVoice")
-        kokoroVoiceID = defaults.string(forKey: "omni.replySpeech.kokoroVoice") ?? "af_heart"
+        // Before the server setting, each device saved its own provider. A device that was set to
+        // Apple keeps speaking with Apple; any other saved pick now follows the server's Omni voice.
+        if defaults.object(forKey: "omni.replySpeech.appleOnly") == nil, defaults.string(forKey: "omni.replySpeech.provider") == "apple" {
+            defaults.set(true, forKey: "omni.replySpeech.appleOnly")
+        }
+        appleOnly = defaults.bool(forKey: "omni.replySpeech.appleOnly")
+        streamsAudio = defaults.bool(forKey: "omni.voice.streamsAudio")
     }
 }
-public enum ReplySpeechPassages {
-    /// Bounded exact-text partitions for the server's UTF-16 character budget.
-    /// Prefer sentence/word boundaries; never summarize or discard a remainder.
-    public static func split(_ text: String, maxCharacters: Int = 4000) -> [String] {
-        guard maxCharacters > 0 else { return [] }
-        var result: [String] = []
-        var start = text.startIndex
-        while start < text.endIndex {
-            var end = start; var count = 0
-            while end < text.endIndex {
-                let next = text.index(after: end)
-                let width = text[end..<next].utf16.count
-                if count + width > maxCharacters { break }
-                count += width; end = next
-            }
-            // An extremely long grapheme must not stall the loop. Ordinary prose
-            // never reaches this case; report it rather than silently losing text.
-            guard end > start else { return [] }
-            if end < text.endIndex, let boundary = text[start..<end].lastIndex(where: { $0.isWhitespace }) {
-                let after = text.index(after: boundary)
-                if after > start { end = after }
-            }
-            result.append(String(text[start..<end])); start = end
+/// One engine of the fallback chain with the voice it would speak in.
+public struct VoiceChainEngine: Sendable {
+    public let engine: VoiceProvider
+    public let voiceID: String
+    public let format: VoiceEngineFormat
+    public init(engine: VoiceProvider, voiceID: String, format: VoiceEngineFormat) { self.engine = engine; self.voiceID = voiceID; self.format = format }
+}
+public enum OmniVoiceChain {
+    /// The engines to try, in order, before Apple on this device: the server's chain, keeping
+    /// only engines that are available now and whose audio this app can play. With an older
+    /// server (no chain) the catalog's own order and each engine's default voice are used.
+    /// A cloud engine is never used, whatever a server says.
+    public static func engines(_ catalog: [VoiceProvider], setting: OmniVoiceSetting?) -> [VoiceChainEngine] {
+        let steps: [VoiceChainStep] = setting?.chain ?? catalog.map { .engine($0.id, voice: $0.defaultVoiceID) }
+        var seen = Set<String>()
+        return steps.compactMap { step in
+            guard step.kind == "engine", let id = step.engineID, seen.insert(id).inserted,
+                  let engine = catalog.first(where: { $0.id == id }), engine.available, !engine.cloud, let format = engine.format else { return nil }
+            let voice = engine.voices.first { $0.id == step.voiceID }?.id ?? engine.defaultVoiceID
+            return VoiceChainEngine(engine: engine, voiceID: voice, format: format)
         }
-        return result
+    }
+    /// Why an engine cannot be used, in plain words.
+    public static func reasonText(_ engine: VoiceProvider) -> String {
+        if engine.cloud { return "Not offered: it would send text to a cloud service." }
+        if engine.contentType == nil { return "Your server needs an update to use this voice." }
+        if engine.format == nil { return "This app cannot play this voice's audio." }
+        switch engine.reason {
+        case "not_configured": return "Not set up on your server."
+        case "not_installed": return "Not installed on your server."
+        case "starting": return "Starting up. Try again in a moment."
+        case "timeout": return "Busy or slow to answer right now."
+        case "unreachable": return "Cannot be reached right now."
+        case "unauthorized": return "Your server is not allowed to use it (check its token)."
+        default: return "Not working right now."
+        }
+    }
+    public static func locationText(_ engine: VoiceProvider) -> String {
+        engine.location == "studio" ? "your Mac Studio" : "your paired server"
     }
 }

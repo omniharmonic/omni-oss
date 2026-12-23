@@ -39,16 +39,22 @@ public enum ThreadTimeline {
         "\(card.noteId)|\(card.op.rawValue)|\(card.updatedAt ?? "")"
     }
 
+    /// A stored message's row id (`ThreadModel.attachments(forMessage:)` finds its pictures by it).
+    public static func messageID(index: Int, message: OmniMessage) -> String {
+        "\(index)-\(message.id ?? "")"
+    }
+
     /// Stored history: messages in the server's order, with each approval and record card
     /// placed by its time (after the last message that is not newer). Anything without a
     /// usable time goes to the end.
     public static func history(_ detail: ThreadDetail, excludingApprovals: Set<String> = [], excludingCards: Set<String> = []) -> [TimelineItem] {
         var rows: [(at: Date?, item: TimelineItem)] = []
         for (index, message) in detail.messages.enumerated() {
-            let id = "\(index)-\(message.id ?? "")"
+            let id = messageID(index: index, message: message)
             if message.role == .tool {
                 rows.append((message.at, .tool(id: "h\(id)", name: message.toolName ?? "tool", ok: nil, summary: nil, running: false)))
-            } else if let text = message.text, !text.isEmpty {
+            } else if let text = message.text, !text.isEmpty || !message.attachments.isEmpty {
+                // A message may be pictures alone (the row then draws no words, only its attachments).
                 rows.append((message.at, .message(id: id, role: message.role, text: message.role == .user ? userText(text) : text, at: message.at)))
             }
         }

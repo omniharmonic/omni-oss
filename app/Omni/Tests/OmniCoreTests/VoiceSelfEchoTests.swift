@@ -117,6 +117,8 @@ final class VoiceSelfHearingBreakerTests: XCTestCase {
         func finish() async throws -> String { recognized }
         func cancel() {}
         func speak(_ text: String) { spokenText.append(text) }
+        var cuePhrases: [String] = []
+        func speakCue(_ cue: VoiceCue, phrase: String) { cuePhrases.append(phrase) }
         func waitForPlayback() async {}
         func silence() {}
     }
@@ -159,6 +161,22 @@ final class VoiceSelfHearingBreakerTests: XCTestCase {
         await voice.finish { sent.append($0); return true }
     }
 
+    func testCuePhraseJoinsSelfEchoNarration() async {
+        let audio = Audio(); let voice = makeVoice(audio)
+        var sent: [String] = []
+        await voice.start()
+        audio.recognized = "What's on today"
+        await voice.finish { sent.append($0); return true }
+        voice.consume([.tool(id: "t1", name: "gcal_list_events", ok: nil, summary: nil, running: true)], running: true)
+        XCTAssertEqual(audio.cuePhrases, ["Checking your calendar."])
+        interrupt(audio)
+        XCTAssertEqual(voice.state, .listening)
+        await automaticTurn(voice, audio, recognized: "checking your calendar", sent: &sent)
+        XCTAssertEqual(sent, ["What's on today"], "Omni's own cue must not be sent as the owner")
+        XCTAssertEqual(voice.captureNotice, "Ignored audio that matched Omni's reply. Still listening.")
+        voice.cancel()
+    }
+
     func testEchoDuringPlaybackIsDiscardedAndListeningResumes() async {
         let audio = Audio(); let voice = makeVoice(audio)
         var sent: [String] = []
@@ -172,6 +190,27 @@ final class VoiceSelfHearingBreakerTests: XCTestCase {
         XCTAssertEqual(voice.transcript, "")
         XCTAssertEqual(voice.captureNotice, "Ignored audio that matched Omni's reply. Still listening.")
         XCTAssertFalse(voice.isPausedForSelfHearing)
+        voice.cancel()
+    }
+
+    /// The new default: conversation view with Talk while Omni speaks. Omni's reply reaching the microphone (the
+    /// playback signal, as recognition hears it after echo cancellation) interrupts, is recognised as Omni and is
+    /// discarded: nothing is sent, nothing is held, and listening resumes.
+    func testWithTalkingOverOmniByDefaultOmnisOwnVoiceIsNeverSentAsTheOwner() async {
+        let audio = Audio(); let voice = makeVoice(audio)
+        let prefs = VoiceTurnPreferences(defaults: UserDefaults(suiteName: "echo-\(UUID().uuidString)")!)
+        voice.configureConversation(view: prefs.conversationView, talkWhileSpeaking: prefs.talkWhileSpeaking)
+        XCTAssertTrue(voice.liveMicrophone)
+        voice.isTurnRunning = { false }
+        var sent: [String] = []
+        await voice.start()
+        await ownerTurnThenReply(voice, audio, sent: &sent, replyID: "r1")
+        interrupt(audio)
+        XCTAssertEqual(voice.state, .listening)
+        await automaticTurn(voice, audio, recognized: "I've drafted the email to Sarah about Thursday's budget review", sent: &sent)
+        XCTAssertEqual(sent, ["Draft the email to Sarah"], "Omni's own words are not the owner's turn")
+        XCTAssertNil(voice.heldUtterance)
+        XCTAssertEqual(voice.captureNotice, "Ignored audio that matched Omni's reply. Still listening.")
         voice.cancel()
     }
 

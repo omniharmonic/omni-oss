@@ -5,11 +5,12 @@ public struct ExternalNavigationQueue: Sendable {
     private var pending: Destination?
     private var focusedCard: String?
     private var focusedApproval: String?
+    private var focusedSpeakers: String?
     public init() {}
     @discardableResult public mutating func receive(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "omni", url.user == nil, url.password == nil,
               url.port == nil, url.query == nil, url.fragment == nil,
-              let host = url.host, ["thread", "approval", "nudge", "card"].contains(host),
+              let host = url.host, ["thread", "approval", "nudge", "card", "speakers"].contains(host),
               url.pathComponents.count == 2 else { return false }
         let id = url.pathComponents[1]
         guard !id.isEmpty, id.utf8.count <= 256,
@@ -17,6 +18,7 @@ public struct ExternalNavigationQueue: Sendable {
         pending = host == "thread" ? .thread(id) : .needsYou
         focusedCard = host == "card" ? id : nil
         focusedApproval = host == "approval" ? id : nil
+        focusedSpeakers = host == "speakers" ? id : nil
         return true
     }
     public mutating func take(signedIn: Bool, unlocked: Bool, navigationReady: Bool) -> Destination? {
@@ -28,6 +30,11 @@ public struct ExternalNavigationQueue: Sendable {
     public mutating func takeFocusedCard() -> String? {
         defer { focusedCard = nil }
         return focusedCard
+    }
+    /// The speaker review a notification tap named (`omni://speakers/<id>`). Consumed once.
+    public mutating func takeFocusedSpeakers() -> String? {
+        defer { focusedSpeakers = nil }
+        return focusedSpeakers
     }
     /// The approval a notification tap named (`omni://approval/<id>`). Consumed once.
     public mutating func takeFocusedApproval() -> String? {

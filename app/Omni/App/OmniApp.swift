@@ -53,7 +53,7 @@ struct OmniApp: App {
         }
 
         Settings {
-            SettingsView(app: app)
+            SettingsWindow(app: app)
                 .modifier(PrivacyLockCover())
         }
         #else

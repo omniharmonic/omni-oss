@@ -5,6 +5,7 @@ import SwiftUI
 public struct RootView: View {
     @Bindable private var app: AppModel
     private let connectsNativeNotifications: Bool
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(app: AppModel) {
         self.init(app: app, connectsNativeNotifications: true)
@@ -22,15 +23,15 @@ public struct RootView: View {
             case .needsServer:
                 ServerSetupView(app: app)
             case .connecting:
-                StatusScreen(symbol: "network", title: "Looking for the server…", message: app.origin?.value) {
-                    ProgressView().controlSize(.small).accessibilityLabel("Connecting")
-                }
+                ConnectingView(app: app)
             case .unreachable(let message):
                 StatusScreen(symbol: "wifi.exclamationmark", title: "Can't connect", message: message) {
                     Button("Try Again") { Task { await app.connect() } }
                         .keyboardShortcut(.defaultAction)
+                        .prominentButton()
                         .accessibilityHint("Looks for the server again")
                     Button("Change Server…") { Task { await app.changeServer() } }
+                        .buttonStyle(.borderless)
                     if let origin = app.origin {
                         Text(origin.value).font(.footnote).foregroundStyle(Color.quietText).textSelection(.enabled)
                             .accessibilityLabel("Server address: \(origin.value)")
@@ -64,6 +65,11 @@ public struct RootView: View {
             await NativeNotifications.shared.reconnect()
             NativeNotifications.shared.deliverPending()
         }
+        // What was typed a moment ago is written before the app can be suspended or quit.
+        .onChange(of: scenePhase) { _, phase in if phase != .active { app.saveDrafts() } }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.saveDrafts() }
+        #endif
         .onOpenURL { if connectsNativeNotifications { NativeNotifications.shared.open($0) } }
         .onChange(of: app.phase) { _, phase in
             if connectsNativeNotifications, phase == .signedIn {
@@ -81,12 +87,50 @@ public struct RootView: View {
     }
 }
 
+/// Between launch and the first screen, while the server answers. Usually a fraction of a second, so
+/// it starts as the launch screen looks — empty — and only says what it is doing when that takes
+/// long enough to wonder. A server that does not answer can be changed without waiting for it.
+struct ConnectingView: View {
+    let app: AppModel
+    @State private var explains = false
+    @State private var offersChange = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                #if os(macOS)
+                .controlSize(.small)
+                #endif
+            Text("Connecting to \(app.origin?.host ?? "your server")").foregroundStyle(Color.quietText).multilineTextAlignment(.center)
+            Button("Change Server…") { Task { await app.changeServer() } }
+                .buttonStyle(.borderless)
+                .frame(minHeight: Metrics.control)
+                .opacity(offersChange ? 1 : 0)
+                .disabled(!offersChange)
+                .accessibilityHidden(!offersChange)
+        }
+        .padding(32)
+        .opacity(explains ? 1 : 0)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .task {
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) { explains = true }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) { offersChange = true }
+        }
+    }
+}
+
 /// A centred icon, title, message and a few controls: every not-in-the-app-yet screen.
 struct StatusScreen<Actions: View>: View {
     let symbol: String
     let title: String
     let message: String?
     @ViewBuilder var actions: Actions
+    @ScaledMetric(relativeTo: .title2) private var symbolSize: CGFloat = 40
 
     var body: some View {
         // Centred when it fits; scrolls when it cannot (the largest text sizes on a phone).
@@ -102,7 +146,7 @@ struct StatusScreen<Actions: View>: View {
     private var content: some View {
         VStack(spacing: 14) {
             Image(systemName: symbol)
-                .font(.system(size: 40, weight: .light))
+                .font(.system(size: min(symbolSize, 72), weight: .regular))
                 .foregroundStyle(Color.quietText)
                 .accessibilityHidden(true)
             Text(title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
@@ -146,7 +190,7 @@ struct ServerSetupView: View {
             }
             Button("Continue") { Task { await app.submitServer() } }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .accessibilityHint("Checks the server and goes to sign-in")
         }
         .onAppear { focused = true }
@@ -164,7 +208,7 @@ struct SignInView: View {
             }
             Button("Sign In") { app.signIn() }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .accessibilityHint("Opens your browser to approve this device")
             if let origin = app.origin {
                 Text(origin.value).font(.footnote).foregroundStyle(Color.quietText).textSelection(.enabled)

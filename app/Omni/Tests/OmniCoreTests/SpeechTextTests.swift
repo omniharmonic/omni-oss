@@ -33,4 +33,21 @@ final class SpeechTextTests: XCTestCase {
         XCTAssertEqual(SpeechText.narration(from: "Use an MP3 file named answer.mp3. The notes are in Prism."), "Use an MP3 file named answer.mp3. The notes are in Prism.")
     }
 
+    func testAttachmentLinksNotSpoken() {
+        let text = SpeechText.narration(from: "Here it is: [▶ Fox video](/api/attachments/a_abcdefghijklmnopqrstuv) enjoy.")
+        XCTAssertFalse(text.contains("Fox video"))
+        XCTAssertFalse(text.contains("▶"))
+        XCTAssertEqual(text, "Here it is: enjoy.")
+        XCTAssertEqual(SpeechText.narration(from: "Look ![Fox in snow](/api/attachments/a_abcdefghijklmnopqrstuv) here."), "Look here.")
+        XCTAssertEqual(SpeechText.narration(from: "See [the docs](https://example.com/a) too."), "See the docs too.")
+    }
+    func testHtmlLinesStillSkipped() {
+        XCTAssertEqual(SpeechText.narration(from: "<summary>Click me</summary>"), "")
+        XCTAssertEqual(SpeechText.narration(from: "Before <b>bold</b> after."), "Before bold after.")
+    }
+    func testInlineStageTagsDroppedAnywhereInLine() {
+        XCTAssertEqual(SpeechText.narration(from: "That's funny <laugh> really."), "That's funny really.")
+        XCTAssertEqual(SpeechText.narration(from: "Is 2 < 3 and 5 > 4?"), "Is 2 < 3 and 5 > 4?")
+    }
+
 }

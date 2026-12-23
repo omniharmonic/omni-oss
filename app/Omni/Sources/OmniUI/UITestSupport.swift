@@ -32,7 +32,7 @@ enum UITestLaunch {
 
     - Lead time: two weeks at most
     - Rated for the winter swell
-      - heavier chain on the north buoy
+      - heavier chain on the north pump
       - standard line elsewhere
     - Price within the grant
 
@@ -233,7 +233,7 @@ private struct FaultInjectingService: OmniService {
         guard faults.contains("sample-data"), !detail.cards.isEmpty else { return detail }
         let cards = detail.cards.map { card -> RecordCard in
             guard let data = try? PrismJSON.encoder().encode(card), var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return card }
-            object["title"] = "Call Dana about the buoy spec"
+            object["title"] = "Call Dana about the pump spec"
             object["path"] = "tasks/call-dana"
             object["type"] = "task"
             object["summary"] = "properties status, due"
@@ -253,9 +253,17 @@ private struct FaultInjectingService: OmniService {
         return ThreadDetail(thread: detail.thread, messages: messages, cards: detail.cards, approvals: detail.approvals, activeTurnId: detail.activeTurnId)
     }
     func updateThread(_ id: String, _ patch: ThreadPatch) async throws -> OmniThread { try await base.updateThread(id, patch) }
-    func startTurn(threadID: String, text: String, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
-        try await base.startTurn(threadID: threadID, text: text, idempotencyKey: idempotencyKey)
+    func startTurn(threadID: String, text: String, spoken: Bool, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        try await base.startTurn(threadID: threadID, text: text, spoken: spoken, idempotencyKey: idempotencyKey)
     }
+    func startTurn(threadID: String, text: String, spoken: Bool, attachmentIDs: [String], idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        try await base.startTurn(threadID: threadID, text: text, spoken: spoken, attachmentIDs: attachmentIDs, idempotencyKey: idempotencyKey)
+    }
+    func uploadImage(_ data: Data, filename: String) async throws -> OmniUpload { try await base.uploadImage(data, filename: filename) }
+    func uploadFile(_ url: URL, filename: String) async throws -> OmniUpload { try await base.uploadFile(url, filename: filename) }
+    func uploadData(_ id: String) async throws -> Data { try await base.uploadData(id) }
+    func deleteUpload(_ id: String) async throws { try await base.deleteUpload(id) }
+    func approvalAttachment(approval: Approval, attachment: DraftAttachment) async throws -> Data { try await base.approvalAttachment(approval: approval, attachment: attachment) }
     func cancelTurn(_ turnID: String) async throws -> TurnCancellation { try await base.cancelTurn(turnID) }
     func threadStream(threadID: String, after: Int) -> AsyncThrowingStream<ThreadStreamUpdate, any Error> { base.threadStream(threadID: threadID, after: after) }
     func notices() -> AsyncThrowingStream<NoticeStreamUpdate, any Error> { base.notices() }
@@ -285,11 +293,11 @@ private struct FaultInjectingService: OmniService {
                 "date": date,
                 "agenda": [
                     ["noteId": "sample-a1", "title": "Stand-up", "start": "\(date)T09:30:00-06:00", "end": "\(date)T09:45:00-06:00"],
-                    ["noteId": "sample-a2", "title": "Buoy spec review with Kevin and the hardware group", "start": "\(date)T11:00:00-06:00", "end": "\(date)T12:00:00-06:00", "location": "Studio B, second floor — or the video link in the invite"],
+                    ["noteId": "sample-a2", "title": "Pump spec review with Kevin and the hardware group", "start": "\(date)T11:00:00-06:00", "end": "\(date)T12:00:00-06:00", "location": "Studio B, second floor — or the video link in the invite"],
                     ["noteId": "sample-a3", "title": "Walk", "location": "Chautauqua"],
                 ],
                 "tasks": [
-                    ["noteId": "sample-t1", "title": "Call Dana about the buoy spec", "status": "open", "due": date],
+                    ["noteId": "sample-t1", "title": "Call Dana about the pump spec", "status": "open", "due": date],
                     ["noteId": "sample-t2", "title": "Send the retreat agenda to the facilitators and ask who can bring a projector", "status": "open", "due": "2026-10-14"],
                     ["noteId": "sample-t3", "title": "Renew the domain", "status": "open"],
                 ],

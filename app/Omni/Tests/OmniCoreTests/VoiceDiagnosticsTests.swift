@@ -30,4 +30,14 @@ final class VoiceDiagnosticsTests: XCTestCase {
         XCTAssertEqual(rows.count, 1)
         XCTAssertEqual(rows.first?["event"] as? String, "playbackFailed")
     }
+    func testPacingEventsAreContentFreeAndPersist() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "events.json")
+        let log = VoiceEventLog(url: url)
+        log.record(.cuePlayed); log.record(.firstAnswerAudio); await log.flush()
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["event"] as? String }, ["cuePlayed", "firstAnswerAudio"])
+        XCTAssertTrue(rows.allSatisfy { Set($0.keys) == ["at", "event"] })
+    }
 }

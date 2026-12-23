@@ -10,7 +10,7 @@ final class PhaseOneTests: OmniUITestCase {
             try await backend.reset(keepGone: true)
             var ids: [String: String] = [:]
             ids["markdown"] = try await backend.thread("Markdown sample", "Show me the markdown sample. stub:plain")
-            ids["approval"] = try await backend.thread("Email Kevin about the buoy spec", "Email Kevin about the buoy spec. stub:approval:email")
+            ids["approval"] = try await backend.thread("Email Kevin about the pump spec", "Email Kevin about the pump spec. stub:approval:email")
             for id in ids.values { try await backend.settle(id) }
             return ids
         } ?? [:]

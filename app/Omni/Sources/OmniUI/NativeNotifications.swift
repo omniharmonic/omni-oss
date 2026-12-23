@@ -173,12 +173,36 @@ public final class NativeNotifications: NSObject, UNUserNotificationCenterDelega
               let destination = navigation.take(signedIn: app.phase == .signedIn,
                 unlocked: !PrivacyLock.shared.locked, navigationReady: readySession === session) else { return }
         let card = navigation.takeFocusedCard()
+        let speakers = navigation.takeFocusedSpeakers()
         if let approval = navigation.takeFocusedApproval() {
             Task { await session.openApproval(approval) }
             return
         }
         session.openExternal(destination)
         if let card { session.cards?.focus(card) }
+        if let speakers, let model = session.speakers { Task { await model.present(speakers) } }
+    }
+
+    /// A push arriving while the app is open. Only "Confirm speakers" is shown (unless Needs you or
+    /// that review is on screen, which is refreshed instead); every other kind is not shown, as
+    /// before this handler existed. A tap on the banner goes through `didReceive` as usual.
+    nonisolated public func userNotificationCenter(_ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void) {
+        let info = notification.request.content.userInfo
+        let category = info["category"] as? String
+        let id = info["id"] as? String
+        Task { @MainActor in
+            completionHandler(foregroundOptions(category: category, id: id))
+        }
+    }
+
+    func foregroundOptions(category: String?, id: String?) -> UNNotificationPresentationOptions {
+        guard let session = app?.session else { return [] }
+        switch session.foregroundPush(category: category, id: id) {
+        case .banner: return [.banner, .list, .sound]
+        case .refreshOnly, .unchanged: return []
+        }
     }
 
     nonisolated public func userNotificationCenter(_ center: UNUserNotificationCenter,

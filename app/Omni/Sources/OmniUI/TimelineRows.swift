@@ -10,9 +10,9 @@ struct TimelineRow: View {
 
     var body: some View {
         switch item {
-        case .message(_, let role, let text, _):
+        case .message(let id, let role, let text, _):
             if role == .user {
-                UserBubble(text: text)
+                UserBubble(text: text, attachments: model.attachments(forMessage: id), model: model)
             } else if role == .notice {
                 Label(text, systemImage: "arrow.triangle.branch")
                     .font(.callout)
@@ -26,7 +26,7 @@ struct TimelineRow: View {
         case .pendingMessage(let text, let failed):
             // Once the server has taken it (the answer is on its way) it is simply the message.
             let sending = !failed && model.sendState == .sending
-            UserBubble(text: text, caption: failed ? "Not delivered" : sending ? "Sending…" : nil)
+            UserBubble(text: text, caption: failed ? "Not delivered" : sending ? "Sending…" : nil, attachments: model.pendingAttachments.compactMap(\.upload), model: model)
                 .opacity(sending ? 0.6 : 1)
         case .tool(_, let name, let ok, let summary, let running):
             ToolChip(name: name, ok: ok, summary: summary, running: running)
@@ -48,15 +48,23 @@ struct TimelineRow: View {
 struct UserBubble: View {
     let text: String
     var caption: String?
+    /// Pictures and files sent with the message (drawn above the words; a message may be pictures alone).
+    var attachments: [OmniUpload] = []
+    var model: ThreadModel?
 
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        VStack(alignment: .trailing, spacing: 4) {
+            if !attachments.isEmpty, let model { MessageAttachments(uploads: attachments, model: model) }
             // As typed: inline markdown (bold, code, links) is drawn; `#` and `-` stay as written.
-            Text(MarkdownBlocks.inline(text))
-                .textSelection(.enabled)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
+            if !text.isEmpty || attachments.isEmpty {
+                Text(MarkdownBlocks.inline(text))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.omniAccent.opacity(scheme == .dark ? 0.28 : 0.16), in: RoundedRectangle(cornerRadius: Metrics.cornerBubble))
+                    .copyMenu(text)
+            }
             if let caption {
                 Text(caption).font(.caption).foregroundStyle(Color.quietText)
             }
@@ -64,7 +72,7 @@ struct UserBubble: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 48)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("You: \(String(MarkdownBlocks.inline(text).characters))\(caption.map { ". \($0)" } ?? "")")
+        .accessibilityLabel("You: \(String(MarkdownBlocks.inline(text).characters))\(attachments.isEmpty ? "" : " \(attachments.count == 1 ? "1 attachment" : "\(attachments.count) attachments")")\(caption.map { ". \($0)" } ?? "")")
     }
 }
 
@@ -74,16 +82,25 @@ struct AgentText: View {
     let streaming: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            MarkdownText(markdown: text, streaming: streaming)
-                .textSelection(.enabled)
-            if streaming {
-                ProgressView().controlSize(.mini).accessibilityLabel("Omni is still writing")
-            }
-        }
+        // Whether Omni is still at work shows once, under the last row (`TranscriptFooter`).
+        MarkdownText(markdown: text, streaming: streaming)
+        .textSelection(.enabled)
+        .copyMenu(text)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Omni: \(streaming ? MarkdownBlocks.parse(text).map(\.plainText).filter { !$0.isEmpty }.joined(separator: "\n") : MarkdownBlocks.plainText(text))")
+    }
+}
+
+private extension View {
+    /// Mac: Copy on a right-click takes the whole message, as written. (On iPhone and iPad a long press
+    /// belongs to text selection, whose own menu copies.)
+    @ViewBuilder func copyMenu(_ text: String) -> some View {
+        #if os(macOS)
+        contextMenu { Button("Copy Message") { Pasteboard.copy(text) } }
+        #else
+        self
+        #endif
     }
 }
 
@@ -94,25 +111,43 @@ struct ToolChip: View {
     let ok: Bool?
     let summary: String?
     let running: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         HStack(spacing: 6) {
             if running {
                 ProgressView().controlSize(.mini)
             } else {
-                Image(systemName: ok == false ? "xmark.circle" : "wrench.and.screwdriver")
-                    .foregroundStyle(ok == false ? AnyShapeStyle(.red) : AnyShapeStyle(Color.quietText))
+                Image(systemName: ok == false ? "xmark.circle" : Self.symbol(name))
+                    .font(.callout)
+                    .foregroundStyle(ok == false ? AnyShapeStyle(Color.failureText) : AnyShapeStyle(Color.quietText))
             }
             Text(ThreadTimeline.toolLabel(name)).font(.callout)
             if let summary, !summary.isEmpty {
-                Text(summary).font(.caption).foregroundStyle(Color.quietText).lineLimit(1)
+                Text(summary).font(.caption).foregroundStyle(Color.quietText).lineLimit(typeSize.isAccessibilitySize ? 4 : 1)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.quaternary.opacity(0.6), in: Capsule())
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: Metrics.cornerCard))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Tool: \(ThreadTimeline.toolLabel(name)), \(running ? "running" : ok == false ? "failed" : "finished")\(summary.map { ". \($0)" } ?? "")")
+    }
+}
+
+extension ToolChip {
+    /// What kind of work it was, at a glance; the wrench for anything not recognised.
+    static func symbol(_ name: String) -> String {
+        let words = Set(name.lowercased().split { !$0.isLetter }.map(String.init))
+        func has(_ any: String...) -> Bool { !words.isDisjoint(with: any) }
+        if has("web", "browser", "url", "extract", "fetch") { return "globe" }
+        if has("search", "query", "find", "grep") { return "magnifyingglass" }
+        if has("propose") { return "hand.raised" }
+        if has("calendar", "event", "events") { return "calendar" }
+        if has("terminal", "shell", "execute", "code", "bash") { return "terminal" }
+        if has("create", "update", "edit", "write", "patch") { return "square.and.pencil" }
+        if has("read", "get", "list", "note", "notes") { return "doc.text" }
+        return "wrench.and.screwdriver"
     }
 }
 
@@ -141,13 +176,13 @@ struct RecordCardView: View {
                     Label("Open in Prism", systemImage: "arrow.up.right").labelStyle(.iconOnly).foregroundStyle(Color.quietText)
                 }
             }
-            .padding(10)
+            .padding(CardMetrics.padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .background(.background, in: RoundedRectangle(cornerRadius: Metrics.cornerCard))
+            .overlay(RoundedRectangle(cornerRadius: Metrics.cornerCard).strokeBorder(.separator))
+            .contentShape(RoundedRectangle(cornerRadius: Metrics.cornerCard))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .contextMenu {
             if let link { Button("Open in Browser") { openURL(link.web) } }
         }

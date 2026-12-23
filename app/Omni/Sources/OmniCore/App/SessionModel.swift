@@ -60,9 +60,13 @@ public final class SessionModel {
     public let approvals: ApprovalCenter
     public let nudges: NudgeCenter?
     public let cards: CardsModel?
+    /// "Confirm speakers" reviews (nil against a server/fake without the routes).
+    public let speakers: SpeakerReviewsModel?
     public let today: TodayModel
     public let jobs: JobsModel
     public let skills: SkillsModel?
+    /// Settings → Default Model: the agent's default model, everywhere.
+    public let defaultModel: DefaultModelSettings
 
     private var navigationGeneration = 0
     private var dispatchedTaskThreads: [String: String] = [:]
@@ -159,6 +163,10 @@ public final class SessionModel {
         voiceThreadID = threadID
     }
 
+    /// The Needs you screen is showing (set by the view as it appears and disappears; on iPhone its
+    /// tab does not change `destination`). A "Confirm speakers" push then refreshes, without a banner.
+    public var needsYouOnScreen = false
+
     public private(set) var externalNavigationRequests = 0
     public func openExternal(_ destination: Destination) {
         self.destination = destination
@@ -182,9 +190,12 @@ public final class SessionModel {
     }
 
     public var replySpeechService: (any HermesSpeechService)? { service as? any HermesSpeechService }
+    /// Loads the vault pictures and videos answers show (`/api/attachments/:id`).
+    public var attachmentService: (any AttachmentService)? { service as? any AttachmentService }
     private let service: any OmniService
     private let sink: ErrorSink
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let drafts: DraftStore
     @ObservationIgnored private var threadModels: [String: ThreadModel] = [:]
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
 
@@ -192,10 +203,12 @@ public final class SessionModel {
         service: any OmniService,
         confirmation: any SendConfirmation = NoSendConfirmation(),
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        drafts: DraftStore? = nil,
         onSignedOut: @escaping @MainActor () -> Void
     ) {
         self.service = service
         self.sleep = sleep
+        self.drafts = drafts ?? DraftStore()
         let sink = ErrorSink(onSignedOut: onSignedOut)
         self.sink = sink
         self.threads = ThreadListModel(service: service, sink: sink)
@@ -203,9 +216,11 @@ public final class SessionModel {
         let nudges = (service as? any NudgeService).map { NudgeCenter(service: $0, sink: sink) }
         self.nudges = nudges
         self.cards = (service as? any CardService).map { CardsModel(service: $0, nudges: nudges, sink: sink) }
+        self.speakers = (service as? any SpeakerReviewService).map { SpeakerReviewsModel(service: $0, sink: sink) }
         self.today = TodayModel(service: service, sink: sink, approvals: approvals)
         self.jobs = JobsModel(service: service, sink: sink)
         self.skills = (service as? any SkillService).map { SkillsModel(service: $0, sink: sink) }
+        self.defaultModel = DefaultModelSettings(service: service, sink: sink)
         approvals.threadDidChange = { [weak self] threadID in
             guard let self else { return }
             await self.threads.refresh()
@@ -214,11 +229,32 @@ public final class SessionModel {
         cards?.approvalDidArrive = { [approvals] approval in approvals.ingest([approval]) }
     }
 
+    /// Today's "Needs you" section: the pending drafts Today lists, and every speaker review that
+    /// still asks something. Whatever the Needs you badge counts as "Confirm speakers" is here too,
+    /// so Today never says "Nothing needs a decision" while a review waits.
+    public var todayNeedsYou: TodayNeedsYou {
+        TodayNeedsYou(approvalIDs: today.approvalIDs.filter { approvals.card(for: $0)?.approval.status == .pending },
+                      speakerReviews: speakers?.cards ?? [])
+    }
+
+    /// Why Needs you could not be read, if it could not. A failed read of the speaker reviews counts:
+    /// otherwise "Confirm speakers" would just be absent, with nothing saying it could not be loaded.
+    public var needsYouFailure: String? {
+        cards?.phase.failure ?? approvals.phase.failure ?? speakers?.phase.failure
+    }
+
+    /// Read Today again, with the speaker reviews its Needs you section lists.
+    public func refreshToday() async {
+        await today.refresh()
+        await speakers?.refresh()
+    }
+
     /// The Needs you badge: decisions, drafts ready to send, and drafts that belong to no card.
     public var needsYouCount: Int {
-        guard let cards else { return approvals.pendingCount }
+        let asking = speakers?.askingCount ?? 0
+        guard let cards else { return approvals.pendingCount + asking }
         let unlinked = approvals.pending.filter { !cards.linkedApprovalIDs.contains($0.id) }.count
-        return cards.decide.count + cards.approve.count + unlinked
+        return cards.decide.count + cards.approve.count + unlinked + asking
     }
 
     /// Start following the owner-wide change channel.
@@ -240,13 +276,28 @@ public final class SessionModel {
         threadModels.removeAll()
     }
 
+    /// What was typed in the New Chat box and not sent: it is there again when the box is.
+    public var newChatDraft: String {
+        get { drafts.text(for: DraftStore.newChat) }
+        set { drafts.set(newValue, for: DraftStore.newChat) }
+    }
+
+    /// The model chip of the New Chat box: which model the conversation being written will start on.
+    public func makeNewChatModel() -> NewChatModel { NewChatModel(service: service) }
+
+    /// The pictures for a message that has no thread yet (the New Chat box).
+    public func makeAttachmentTray() -> AttachmentTray {
+        let sink = sink
+        return AttachmentTray(service: service, describe: { sink.describe($0) })
+    }
+
     /// The model for one thread (kept while it is open, so a draft survives navigation).
     public func threadModel(for id: String) -> ThreadModel {
         if let existing = threadModels[id] { return existing }
         if threadModels.count >= 12 {
             for (key, model) in threadModels where !model.isOpen && model.draft.isEmpty { threadModels[key] = nil }
         }
-        let model = ThreadModel(threadID: id, service: service, approvals: approvals, cards: cards, sink: sink, sleep: sleep, onRead: { [weak self] id, sequence in
+        let model = ThreadModel(threadID: id, service: service, approvals: approvals, cards: cards, sink: sink, sleep: sleep, drafts: drafts, onRead: { [weak self] id, sequence in
             self?.threads.markRead(id, through: sequence)
         }, onUnavailable: { [weak self] id in
             self?.threads.markGone(id)
@@ -267,6 +318,7 @@ public final class SessionModel {
         guard await threads.remove(id) else { return false }
         threadModels[id]?.close()
         threadModels[id] = nil
+        drafts.set("", for: id)
         if destination == .thread(id) { destination = .today }
         return true
     }
@@ -276,21 +328,29 @@ public final class SessionModel {
         await threads.refresh()
         await approvals.refresh()
         switch destination {
-        case .today, nil: await today.refresh()
+        case .today, nil: await refreshToday()
         case .recurring: await jobs.refresh()
         case .thread(let id): await threadModels[id]?.reload()
-        case .needsYou: await cards?.refresh(); await nudges?.refresh()
+        case .needsYou: await speakers?.refresh(); await cards?.refresh(); await nudges?.refresh()
         case .newThread: break
         }
     }
 
     /// Create a thread from the new-thread composer and open it.
     @discardableResult
-    public func startThread(prompt: String) async -> Bool {
-        guard let created = await threads.create(prompt: prompt) else { return false }
+    public func startThread(prompt: String, attachments: [ComposerAttachment] = [], model: ModelChoice? = nil) async -> Bool {
+        guard let created = await threads.create(prompt: prompt, attachmentIDs: attachments.compactMap { $0.upload?.id }, model: model) else { return false }
+        remember(prompt, createdIn: created)
         newThreadUsesVoice = false
         destination = .thread(created.thread.id)
         return true
+    }
+
+    /// The agent stores a first message only once its turn has begun, after the thread is first read:
+    /// until then the conversation shows the words that were sent.
+    private func remember(_ prompt: String, createdIn created: CreatedThread) {
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        threadModel(for: created.thread.id).rememberCreatedPrompt(prompt)
     }
 
     public func taskThreadID(_ task: OmniToday.TaskItem) -> String? {
@@ -324,6 +384,7 @@ public final class SessionModel {
         """
         guard let created = await threads.create(prompt: prompt, taskNoteID: task.noteId, title: String(task.title.prefix(200))) else { return false }
         dispatchedTaskThreads[task.noteId] = created.thread.id
+        remember(prompt, createdIn: created)
         guard !Task.isCancelled, navigation == navigationGeneration, voiceRequest == voiceGeneration else { return false }
         cancelPendingVoiceActivation()
         cancelConversationVoice()
@@ -335,13 +396,13 @@ public final class SessionModel {
     }
 
     /// A late creation still appears in the list, but cannot navigate or adopt a newer voice session.
-    @discardableResult public func startVoiceThread(prompt: String, voice: VoiceConversation) async -> Bool {
+    @discardableResult public func startVoiceThread(prompt: String, voice: VoiceConversation, spoken: Bool = false) async -> Bool {
         guard ownsVoice(voice, threadID: nil) else { return false }
         let request = voiceGeneration
-        guard let created = await threads.create(prompt: prompt, source: "voice") else { return false }
+        guard let created = await threads.create(prompt: prompt, source: "voice", spoken: spoken) else { return false }
         guard request == voiceGeneration, ownsVoice(voice, threadID: nil) else { return false }
         let model = threadModel(for: created.thread.id)
-        model.rememberCreatedVoicePrompt(prompt)
+        model.rememberCreatedPrompt(prompt)
         if let turn = created.turnId { model.rememberCreatedVoiceTurn(turn) }
         voiceThreadID = created.thread.id; newThreadUsesVoice = false
         destination = .thread(created.thread.id)
@@ -398,6 +459,7 @@ public final class SessionModel {
         await approvals.refresh()
         await nudges?.refresh()
         await cards?.refresh()
+        await speakers?.refresh()
         for model in threadModels.values where model.isOpen { await model.changedOnServer() }
         // Today lists approvals and what is in flight: keep it honest once it has been shown.
         if today.hasContent, destination == .today || destination == nil { await today.refresh() }
@@ -418,6 +480,8 @@ public final class SessionModel {
         case "item-card":
             await cards?.refresh()
             if let threadID = notice.threadId, let model = threadModels[threadID], model.isOpen { await model.changedOnServer() }
+        case "speaker-review":
+            await speakers?.refresh()
         default:
             break
         }

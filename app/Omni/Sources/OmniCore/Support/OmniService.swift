@@ -11,7 +11,7 @@ public protocol OmniService: Sendable {
     func thread(_ id: String) async throws -> ThreadDetail
     func acknowledgeThreadRead(_ id: String, through sequence: Int) async throws -> Bool
     func updateThread(_ id: String, _ patch: ThreadPatch) async throws -> OmniThread
-    func startTurn(threadID: String, text: String, idempotencyKey: IdempotencyKey) async throws -> TurnStart
+    func startTurn(threadID: String, text: String, spoken: Bool, idempotencyKey: IdempotencyKey) async throws -> TurnStart
     func cancelTurn(_ turnID: String) async throws -> TurnCancellation
     func threadStream(threadID: String, after: Int) -> AsyncThrowingStream<ThreadStreamUpdate, any Error>
     func notices() -> AsyncThrowingStream<NoticeStreamUpdate, any Error>
@@ -23,12 +23,56 @@ public protocol OmniService: Sendable {
     func job(_ id: String, _ action: JobAction) async throws -> OmniJob
     func tasks(cursor: String?) async throws -> OmniTasksPage
     func today(date: String) async throws -> OmniToday
+    /// The models one conversation may be switched to (the server's allowlist).
+    func models() async throws -> ModelMenu
+    /// Choose one conversation's model; nil = the agent's default. Never changes that default.
+    func setThreadModel(_ id: String, _ choice: ModelChoice?) async throws -> OmniThread
+    /// Change the agent's default model everywhere (Settings → Default Model).
+    func setDefaultModel(_ choice: ModelChoice) async throws -> DefaultModelChange
+    /// Send a message with pictures (`attachmentIDs`: uploads from ``uploadImage(_:filename:)``).
+    func startTurn(threadID: String, text: String, spoken: Bool, attachmentIDs: [String], idempotencyKey: IdempotencyKey) async throws -> TurnStart
+    /// Upload one picture (already a JPEG of at most 2048 px) for a message.
+    func uploadImage(_ data: Data, filename: String) async throws -> OmniUpload
+    /// Upload one document (PDF, Office, text) from a local file for a message.
+    func uploadFile(_ url: URL, filename: String) async throws -> OmniUpload
+    /// The bytes of an uploaded picture, for a thumbnail.
+    func uploadData(_ id: String) async throws -> Data
+    /// Remove an upload that was not sent.
+    func deleteUpload(_ id: String) async throws
+    /// One file of an email draft: the server's copy, already checked against the sha256 the draft's digest covers.
+    func approvalAttachment(approval: Approval, attachment: DraftAttachment) async throws -> Data
 }
 
 public extension OmniService {
     func acknowledgeThreadRead(_ id: String, through sequence: Int) async throws -> Bool { false }
     func tasks(cursor: String?) async throws -> OmniTasksPage {
         throw PrismError.invalidRequest("Task pagination is unavailable in this service.")
+    }
+    /// A service without attachments sends plain messages and refuses the rest.
+    func startTurn(threadID: String, text: String, spoken: Bool, attachmentIDs: [String], idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        guard attachmentIDs.isEmpty else { throw PrismError.invalidRequest("Attachments are unavailable in this service.") }
+        return try await startTurn(threadID: threadID, text: text, spoken: spoken, idempotencyKey: idempotencyKey)
+    }
+    func uploadImage(_ data: Data, filename: String) async throws -> OmniUpload {
+        throw PrismError.invalidRequest("Attachments are unavailable in this service.")
+    }
+    func uploadFile(_ url: URL, filename: String) async throws -> OmniUpload {
+        throw PrismError.invalidRequest("Attachments are unavailable in this service.")
+    }
+    func uploadData(_ id: String) async throws -> Data {
+        throw PrismError.invalidRequest("Attachments are unavailable in this service.")
+    }
+    func deleteUpload(_ id: String) async throws {}
+    func approvalAttachment(approval: Approval, attachment: DraftAttachment) async throws -> Data {
+        throw PrismError.invalidRequest("Attachments are unavailable in this service.")
+    }
+    /// A service without the picker offers none.
+    func models() async throws -> ModelMenu { ModelMenu(enabled: false, models: [], hermesDefault: nil) }
+    func setThreadModel(_ id: String, _ choice: ModelChoice?) async throws -> OmniThread {
+        throw PrismError.invalidRequest("Choosing a model is unavailable in this service.")
+    }
+    func setDefaultModel(_ choice: ModelChoice) async throws -> DefaultModelChange {
+        throw PrismError.invalidRequest("Changing the default model is unavailable in this service.")
     }
 }
 
@@ -57,8 +101,21 @@ public struct LiveOmniService: OmniService, NativePushService {
     public func thread(_ id: String) async throws -> ThreadDetail { try await client.thread(id) }
     public func acknowledgeThreadRead(_ id: String, through sequence: Int) async throws -> Bool { try await client.acknowledgeThreadRead(id, through: sequence) }
     public func updateThread(_ id: String, _ patch: ThreadPatch) async throws -> OmniThread { try await client.updateThread(id, patch) }
-    public func startTurn(threadID: String, text: String, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
-        try await client.startTurn(threadID: threadID, text: text, idempotencyKey: idempotencyKey)
+    public func models() async throws -> ModelMenu { try await client.models() }
+    public func setThreadModel(_ id: String, _ choice: ModelChoice?) async throws -> OmniThread { try await client.setThreadModel(id, choice) }
+    public func setDefaultModel(_ choice: ModelChoice) async throws -> DefaultModelChange { try await client.setDefaultModel(choice) }
+    public func startTurn(threadID: String, text: String, spoken: Bool, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        try await client.startTurn(threadID: threadID, text: text, spoken: spoken, idempotencyKey: idempotencyKey)
+    }
+    public func startTurn(threadID: String, text: String, spoken: Bool, attachmentIDs: [String], idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        try await client.startTurn(threadID: threadID, text: text, spoken: spoken, attachmentIDs: attachmentIDs, idempotencyKey: idempotencyKey)
+    }
+    public func uploadImage(_ data: Data, filename: String) async throws -> OmniUpload { try await client.uploadImage(data, filename: filename) }
+    public func uploadFile(_ url: URL, filename: String) async throws -> OmniUpload { try await client.uploadFile(at: url, filename: filename) }
+    public func uploadData(_ id: String) async throws -> Data { try await client.upload(id: id) }
+    public func deleteUpload(_ id: String) async throws { try await client.deleteUpload(id: id) }
+    public func approvalAttachment(approval: Approval, attachment: DraftAttachment) async throws -> Data {
+        try await client.approvalAttachment(approval: approval, attachment: attachment)
     }
     public func cancelTurn(_ turnID: String) async throws -> TurnCancellation { try await client.cancelTurn(turnID) }
     public func threadStream(threadID: String, after: Int) -> AsyncThrowingStream<ThreadStreamUpdate, any Error> {

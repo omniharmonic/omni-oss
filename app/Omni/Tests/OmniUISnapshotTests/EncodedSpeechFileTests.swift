@@ -51,6 +51,11 @@ final class EncodedSpeechFileTests: XCTestCase {
         while let buffer = try mp3.read() { mp3Frames += Int(buffer.frameLength) }
         XCTAssertEqual(mp3Frames, 148032)
     }
+    func testDurationSecondsMatchesDecodedFrames() throws {
+        let reader = try EncodedSpeechFile(url: fixture)
+        let duration = try XCTUnwrap(reader.durationSeconds)
+        XCTAssertEqual(duration, 148032 / reader.format.sampleRate, accuracy: 0.05)
+    }
     func testDecodedDurationBudgetStillRejectsNonemptyAudio() throws {
         let reader = try EncodedSpeechFile(url: fixture, maximumSeconds: 0.1)
         XCTAssertThrowsError(try reader.read())

@@ -11,21 +11,52 @@ import Observation
     func finish() async throws -> String
     func cancel()
     func speak(_ text: String)
+    /// A short filler phrase, already chosen by the conversation from `VoiceCuePhrases`
+    /// (so self-echo can match it). It shares the reply's playback queue, so
+    /// `waitForPlayback` also waits for it.
+    func speakCue(_ cue: VoiceCue, phrase: String)
     func waitForPlayback() async
     func configureActivity(enabled: Bool, receive: @escaping @MainActor (VoiceActivityEvent) -> Void)
+    /// Whether this turn's cues defer to interim lines (see `VoiceConversation.narratesWork`).
+    func configureNarration(enabled: Bool)
     func recoverStartupDraft() async -> String?
     func setInputMuted(_ muted: Bool)
     func silence()
+    /// Conversation view and its live mic apply to the next session (see `VoiceConversation.configureConversation`).
+    func configureConversation(view: Bool, liveMicrophone: Bool)
+    /// True while the device holds the microphone for this conversation (capturing, or listening while Omni speaks).
+    var holdsMicrophone: Bool { get }
+    /// The output route changed mid-session: whether listening over Omni is still safe on it.
+    func setTalkOverAllowed(_ allowed: Bool)
+    /// Live mic: listen for the owner while Omni works or speaks, through the interruption monitor.
+    func listenWhileAnswering()
+    /// Whether Omni's reply is audible now. Speech heard while it is not is the owner's cut-in.
+    var isPlayingReply: Bool { get }
+    /// When Omni's reply audio last went quiet (system uptime), or nil. Live mic: speech heard soon after is
+    /// still checked as possible echo of Omni's own voice.
+    var lastReplyAudioEndedAt: Double? { get }
+    /// A tap cut-in: stop Omni's voice and start a capture, without touching the running turn.
+    func cutIn() async throws
 }
 
 public enum VoiceInterruptionEvent: Sendable { case speech, speechEvidence(VoiceActivityFrame), unavailable(String), playbackFailed(String) }
 
 public extension ConversationAudio {
     func recoverStartupDraft() async -> String? { nil }
+    func speakCue(_ cue: VoiceCue, phrase: String) {}
+    func configureNarration(enabled: Bool) {}
     func setInputMuted(_ muted: Bool) {}
     func configureInterruption(enabled: Bool, receive: @escaping @MainActor (VoiceInterruptionEvent) -> Void) {}
     var recoveryNotice: String? { nil }
     func configureRecordingLimit(_ receive: @escaping @MainActor () -> Void) {}
+    func configureConversation(view: Bool, liveMicrophone: Bool) {}
+    var holdsMicrophone: Bool { false }
+    func setTalkOverAllowed(_ allowed: Bool) {}
+    func listenWhileAnswering() {}
+    /// Treats any speech as heard during playback: today's rule.
+    var isPlayingReply: Bool { true }
+    var lastReplyAudioEndedAt: Double? { nil }
+    func cutIn() async throws { silence(); try await start() }
     func configureActivity(enabled: Bool, receive: @escaping @MainActor (VoiceActivityEvent) -> Void) {
         if enabled { receive(.unavailable("Automatic speech detection is unavailable. Use Send turn.")) }
     }
@@ -42,6 +73,9 @@ public extension ConversationAudio {
         audio.setInputMuted(muted)
         if muted {
             activityWatchdog?.cancel(); activityWatchdog = nil; endpointCountdown = nil
+        } else if liveMicrophone, heldUtterance == nil, state == .answering || state == .speaking {
+            // Held words wait for the turn to end; listening again could replace them.
+            audio.listenWhileAnswering()
         }
     }
     public private(set) var problem: String?
@@ -69,10 +103,14 @@ public extension ConversationAudio {
     public var acousticInterruptionEnabled = false
     public private(set) var interruptionNotice: String?
     public var saveRecoveredDraft: @MainActor (String) -> Void = { _ in }
+    /// Installed by the UI: keeps held words as an unsent draft when Pause arrives.
+    public var saveHeldDraft: @MainActor (String) -> Void = { _ in }
     public var recordingLimitReached: @MainActor () -> Void = {}
     public var automaticFinish: @MainActor () -> Void = {}
     public private(set) var endpointMode: VoiceTurnMode = .thinkAloud
     public private(set) var endpointPause = 12.0
+    /// The "Sending in 3…" grace for a pause of 2 seconds or more (see `VoiceEndpointPolicy`).
+    public private(set) var endpointCountdownEnabled = true
     private var endpointPolicy = VoiceEndpointPolicy()
     private var activityWatchdog: Task<Void, Never>?
     private var lastActivityAt: Double?
@@ -83,9 +121,60 @@ public extension ConversationAudio {
     private var generation = 0
     private var starting = false
     private var privacyLocked = false
-    public var canStart: Bool { !privacyLocked && !isMicrophoneMuted && !starting && (state == .off || state == .paused || state == .answering || state == .speaking) }
+    /// Installed by the UI: whether the thread's turn is still running. Narrated turns hold a
+    /// cut-in's words while it is true.
+    public var isTurnRunning: @MainActor () -> Bool = { false }
+    /// The owner's words, held while Omni's turn runs; sent once it ends. Never cancels or steers the turn.
+    public private(set) var heldUtterance: String?
+    nonisolated public static let heldNotice = "I'll get to that next."
+    /// Conversation view: cutting in holds the words and leaves the turn running.
+    public private(set) var conversationView = false
+    /// Conversation view with "Talk while Omni speaks": the mic listens while Omni works or speaks.
+    public private(set) var liveMicrophone = false
+    /// Why the microphone does not listen over Omni this session although a setting asks for it (the output
+    /// cannot be echo-cancelled), in words for the screen. Nil when it listens, or when no setting asks.
+    public private(set) var liveMicrophoneNote: String?
+    /// Whether a cut-in while a turn runs holds the words instead of sending them.
+    public var holdsCutIns: Bool { narratesWork || conversationView }
+    /// A tap cut-in is possible: conversation view, a live unmuted session, Omni answering or speaking, nothing held.
+    public var canCutIn: Bool {
+        conversationView && isSessionActive && !privacyLocked && !isMicrophoneMuted && heldUtterance == nil
+            && (state == .answering || state == .speaking)
+    }
+    public var canStart: Bool { !privacyLocked && !isMicrophoneMuted && !starting && heldUtterance == nil && (state == .off || state == .paused || state == .answering || state == .speaking) }
+    /// Assistant blocks already narrated in full, by block id.
     private var spoken: [String: String] = [:]
+    /// Sentence state for blocks still streaming, by block id.
+    private var streams: [String: SentenceStream] = [:]
     private var hasQueuedReplySpeech = false
+    // Spoken cues: an acknowledgement if no answer starts soon after sending (narration
+    // off only), and tool-progress phrases while Hermes works.
+    static let acknowledgementDelay = 0.7
+    static let cueInterval = 4.0
+    /// With narration on, a tool cue waits this long for an interim line first.
+    static let narrationFallbackDelay = 1.5
+    private let hasPendingApproval: @MainActor () -> Bool
+    /// Waits before the acknowledgement; injected so tests fire it by hand.
+    var sleep: @MainActor (Double) async -> Void = { try? await Task.sleep(for: .seconds($0)) }
+    private var acknowledgementTask: Task<Void, Never>?
+    /// Answer prose was spoken in this turn; tool cues stop from then on.
+    private var answerStarted = false
+    private var cuedTools: Set<String> = []
+    private var lastCueAt: Double?
+    /// Narrated turns: Omni's interim lines are spoken; the canned cue is only a fallback.
+    public private(set) var narratesWork = false
+    private var lastLineAt: Double?
+    /// Answer sentences handed to speech this turn (a counter, so same-tick lines still count).
+    private var linesSpoken = 0
+    /// Blocks that spoke a sentence while still streaming.
+    private var blocksSpokenWhileStreaming: Set<String> = []
+    /// Blocks that finalized while work ran after speaking a line; one per block. Content-free.
+    public private(set) var interimLinesQueued = 0
+    private var toolStartedAt: [String: Double] = [:]
+    private var runningToolIDs: Set<String> = []
+    private var fallbackTasks: [String: Task<Void, Never>] = [:]
+    /// Round-robin acknowledgement variant for this conversation.
+    private var acknowledgementVariant = 0
     // Self-echo defenses. Omni can hear its own reply (acoustic interruption during
     // playback, or output latency right after it) and must not send that as the owner.
     /// Clock for playback end; frames carry the same system-uptime clock.
@@ -101,14 +190,49 @@ public extension ConversationAudio {
     /// Automatic sending stopped because Omni seemed to answer itself. Cleared by an owner tap.
     public private(set) var isPausedForSelfHearing = false
     public static let selfHearingNotice = "Voice paused: Omni may be hearing itself. Your words are saved as an unsent draft. Tap Resume to keep talking."
-    public init(audio: any ConversationAudio) { self.audio = audio }
+    public init(audio: any ConversationAudio, hasPendingApproval: @escaping @MainActor () -> Bool = { false }) {
+        self.audio = audio
+        self.hasPendingApproval = hasPendingApproval
+    }
 
     /// Preferences apply to the next capture. Changing modes requires pausing first.
-    public func configureEndpoint(mode: VoiceTurnMode, pauseSeconds: Double) {
+    public func configureEndpoint(mode: VoiceTurnMode, pauseSeconds: Double, countdown: Bool = true) {
         guard state == .off || state == .paused else { return }
         endpointMode = mode
         endpointPause = VoiceTurnPreferences.pauseChoices.contains(pauseSeconds) ? pauseSeconds : 12
+        endpointCountdownEnabled = countdown
     }
+    /// Applies to the next turn; ignored while a session is working, like `configureEndpoint`.
+    public func configureNarration(enabled: Bool) {
+        guard state == .off || state == .paused else { return }
+        narratesWork = enabled
+        audio.configureNarration(enabled: enabled)
+    }
+    /// Applies to the next session; ignored while one is working, like `configureNarration`.
+    public func configureConversation(view: Bool, talkWhileSpeaking: Bool, unavailable: String? = nil) {
+        guard state == .off || state == .paused else { return }
+        liveMicrophoneRequested = view && talkWhileSpeaking
+        conversationView = view
+        liveMicrophone = view && talkWhileSpeaking && unavailable == nil
+        liveMicrophoneNote = view ? unavailable : nil
+        audio.configureConversation(view: view, liveMicrophone: liveMicrophone)
+    }
+    /// The conversation view asked for the live microphone (before the route was considered).
+    private var liveMicrophoneRequested = false
+    /// The output route changed during a session (headphones in or out, AirPlay picked): listening over Omni follows
+    /// it now rather than at the next session. `unavailable` is the route's reason, or nil when it is safe.
+    public func updateTalkOverRoute(unavailable: String?) {
+        guard isSessionActive else { return }
+        audio.setTalkOverAllowed(unavailable == nil)
+        let wasLive = liveMicrophone
+        liveMicrophone = liveMicrophoneRequested && unavailable == nil
+        liveMicrophoneNote = conversationView ? unavailable : nil
+        if liveMicrophone && !wasLive, !isMicrophoneMuted, heldUtterance == nil, state == .answering || state == .speaking {
+            audio.listenWhileAnswering()
+        }
+    }
+    /// When his speech was last heard in this session (system uptime): detector frames while listening, or a cut-in.
+    public private(set) var lastHeardSpeechAt: Double?
     public func keepListening() {
         guard state == .listening else { return }
         automaticSubmitPending = false
@@ -125,6 +249,7 @@ public extension ConversationAudio {
             let decision = endpointPolicy.accept(frame, now: now)
             if decision != .unavailable {
                 if frame.isSpeech {
+                    lastHeardSpeechAt = now
                     if captureSpeechOnset == nil { captureSpeechOnset = frame.capturedAt }
                     automaticSubmitPending = false
                 }
@@ -210,27 +335,32 @@ public extension ConversationAudio {
             case .playbackFailed(let reason):
                 self.pause(); self.problem = "Speech playback stopped: \(reason). Resume or review the reply in chat."
             case .speech, .speechEvidence:
-                guard !self.isMicrophoneMuted else { return }
+                guard !self.isMicrophoneMuted, self.heldUtterance == nil else { return }
                 guard self.state == .answering || self.state == .speaking else { return }
                 // Onset is during playback: possibly Omni's own voice until the transcript says otherwise.
+                // With the live mic and nothing playing, the speech is the owner's cut-in while Omni works.
+                let playing = !self.liveMicrophone || self.audio.isPlayingReply
                 let now = self.uptime()
-                self.lastPlaybackEndedAt = now; self.captureSpeechOnset = now
-                self.captureBeganDuringPlayback = true; self.automaticSubmitPending = false
-                self.drainTask?.cancel(); self.drainTask = nil
-                self.audio.silence(); self.spoken = [:]; self.hasQueuedReplySpeech = false; self.pendingCompletion = nil
-                self.endpointPolicy = VoiceEndpointPolicy(pauseSeconds: self.endpointPause)
+                self.lastHeardSpeechAt = now
+                if playing { self.lastPlaybackEndedAt = now } else {
+                    VoiceDiagnostics.record(.cutInWhileWorking)
+                    // Reply audio that just went quiet (between passages, or before the drain runs) keeps the
+                    // capture playback-adjacent within `VoiceSelfEcho.windowSeconds`, so the self-echo check runs.
+                    if let ended = self.audio.lastReplyAudioEndedAt, ended > (self.lastPlaybackEndedAt ?? -.infinity) {
+                        self.lastPlaybackEndedAt = ended
+                    }
+                }
+                self.captureSpeechOnset = now
+                self.captureBeganDuringPlayback = playing
+                self.stopReplyForCapture()
                 if case .speechEvidence(let evidence) = event {
                     _ = self.endpointPolicy.accept(evidence, now: ProcessInfo.processInfo.systemUptime)
                 }
-                // The resumed prefix belonged to the accepted previous turn.
-                // Retained microphone lead-in starts a new turn, never that draft again.
-                self.continuingDraft = ""; self.capturedText = ""; self.captureNotice = nil
-                self.emptyAutomaticAttempts = 0
-                self.state = .listening; self.transcript = ""
+                self.state = .listening
                 self.watchActivity(request: request)
             }
         }
-        endpointPolicy = VoiceEndpointPolicy(pauseSeconds: endpointPause)
+        endpointPolicy = VoiceEndpointPolicy(pauseSeconds: endpointPause, countdown: endpointCountdownEnabled)
         audio.configureRecordingLimit { [weak self] in
             guard let self, self.generation == request, self.state == .listening else { return }
             self.recordingLimitReached()
@@ -261,6 +391,44 @@ public extension ConversationAudio {
                 if !(error is CancellationError) { problem = error.localizedDescription }
             }
             VoiceDiagnostics.record(.captureFailed)
+        }
+    }
+
+    /// Stops Omni's reply and readies a fresh capture. Shared by a voice interruption and a tap cut-in;
+    /// the turn itself keeps running.
+    private func stopReplyForCapture() {
+        automaticSubmitPending = false
+        drainTask?.cancel(); drainTask = nil
+        audio.silence(); resetReplySpeech(); pendingCompletion = nil
+        cancelAcknowledgement()
+        endpointPolicy = VoiceEndpointPolicy(pauseSeconds: endpointPause, countdown: endpointCountdownEnabled)
+        // The resumed prefix belonged to the accepted previous turn.
+        // Retained microphone lead-in starts a new turn, never that draft again.
+        continuingDraft = ""; capturedText = ""; captureNotice = nil
+        emptyAutomaticAttempts = 0
+        transcript = ""
+    }
+
+    /// A tap cut-in in conversation view: Omni stops speaking and listens. The turn is never
+    /// cancelled; words spoken while it runs are held. `generation` is kept, so the session's
+    /// interruption and activity callbacks stay valid.
+    public func cutIn() async {
+        guard canCutIn else { return }
+        VoiceDiagnostics.record(.cutInTapped)
+        selfHearing.ownerActed()
+        let request = generation
+        captureSpeechOnset = nil; captureBeganDuringPlayback = false
+        stopReplyForCapture()
+        state = .preparing
+        do {
+            try await audio.cutIn()
+            guard generation == request, !Task.isCancelled else { VoiceDiagnostics.record(.staleCallback); return }
+            state = .listening
+            watchActivity(request: request)
+        } catch {
+            guard generation == request else { return }
+            audio.cancel(); state = .paused
+            if !(error is CancellationError) { problem = error.localizedDescription }
         }
     }
 
@@ -297,7 +465,8 @@ public extension ConversationAudio {
             }
             if !captured.isEmpty { emptyAutomaticAttempts = 0 }
             let recovery = audio.recoveryNotice
-            transcript = text; spoken = [:]; hasQueuedReplySpeech = false; pendingCompletion = nil
+            transcript = text; resetReplySpeech(); pendingCompletion = nil
+            answerStarted = false; cuedTools = []; resetNarration()
             if let recovery {
                 saveRecoveredDraft(text)
                 state = .paused; problem = recovery
@@ -319,34 +488,62 @@ public extension ConversationAudio {
                 }
                 if adjacent { VoiceDiagnostics.record(.playbackAdjacentTurnAccepted) }
             }
-            isSubmitting = submit
-            if submit { VoiceDiagnostics.record(.sending) }
-            let sent = await send(text)
-            guard generation == request, !Task.isCancelled else { VoiceDiagnostics.record(.staleCallback); return }
-            isSubmitting = false
-            if sent {
-                if submit { replyNarration = ""; echoRetries = 0 }
-                VoiceDiagnostics.record(submit ? .sendAccepted : .paused)
-                state = submit ? .answering : .paused
-                if !submit {
-                    if draftReason == .microphoneMute {
-                        problem = nil; captureNotice = "Your words are saved as an unsent draft."
-                    } else {
-                        problem = draftReason == .pause ? "Your words are saved as an unsent draft." : "Recording limit reached. Your words are saved as a draft."
-                    }
-                }
-                if submit, let completed = pendingCompletion {
-                    pendingCompletion = nil
-                    agentDidComplete(completed)
-                }
-            }
-            else { VoiceDiagnostics.record(.sendFailed); state = .paused; problem = "The voice message could not be sent. Review it and retry in this conversation." }
+            if submit, holdsCutIns, isTurnRunning() { hold(text); return }
+            await self.submit(text, request: request, submitting: submit, draftReason: draftReason, send: send)
         } catch {
             guard generation == request else { return }
             audio.cancel(); state = .paused
             VoiceDiagnostics.record(.captureFailed)
             if !(error is CancellationError) { problem = error.localizedDescription }
         }
+    }
+
+    /// Holds the owner's words until the running turn ends. The turn is never cancelled.
+    private func hold(_ text: String) {
+        heldUtterance = text
+        pendingCompletion = nil
+        state = .answering; captureNotice = Self.heldNotice
+        VoiceDiagnostics.record(.utteranceHeld)
+    }
+
+    /// Sends the held words once the turn has ended. Does nothing while it still runs.
+    public func sendHeldUtterance(send: @MainActor (String) async -> Bool) async {
+        guard let text = heldUtterance, isSessionActive, !isTurnRunning() else { return }
+        heldUtterance = nil; captureNotice = nil
+        VoiceDiagnostics.record(.heldUtteranceSent)
+        state = .transcribing
+        await submit(text, request: generation, send: send)
+    }
+
+    /// The shared tail of a spoken turn: send, then move to answering (or hold on a 409).
+    private func submit(_ text: String, request: Int, submitting submit: Bool = true,
+                        draftReason: DraftReason = .recordingLimit, send: @MainActor (String) async -> Bool) async {
+        isSubmitting = submit
+        if submit { VoiceDiagnostics.record(.sending) }
+        let sent = await send(text)
+        guard generation == request, !Task.isCancelled else { VoiceDiagnostics.record(.staleCallback); return }
+        isSubmitting = false
+        if sent {
+            if submit { replyNarration = ""; echoRetries = 0 }
+            VoiceDiagnostics.record(submit ? .sendAccepted : .paused)
+            state = submit ? .answering : .paused
+            if !submit {
+                if draftReason == .microphoneMute {
+                    problem = nil; captureNotice = "Your words are saved as an unsent draft."
+                } else {
+                    problem = draftReason == .pause ? "Your words are saved as an unsent draft." : "Recording limit reached. Your words are saved as a draft."
+                }
+            }
+            // Narrated, the only canned cue is the tool fallback: Omni's own line covers latency.
+            if submit, !narratesWork { scheduleAcknowledgement() }
+            if submit, liveMicrophone, !isMicrophoneMuted { audio.listenWhileAnswering() }
+            if submit, let completed = pendingCompletion {
+                pendingCompletion = nil
+                agentDidComplete(completed)
+            }
+        }
+        else if submit, holdsCutIns, isTurnRunning() { hold(text) }
+        else { VoiceDiagnostics.record(.sendFailed); state = .paused; problem = "The voice message could not be sent. Review it and retry in this conversation." }
     }
 
     /// Speech that began during playback or within `VoiceSelfEcho.windowSeconds` of its end.
@@ -370,34 +567,155 @@ public extension ConversationAudio {
         }
     }
 
-    /// Narrate completed assistant blocks only. Markdown structures can span stream
-    /// fragments; the complete original stays in chat while narration omits artifacts.
+    /// Narrate assistant streaming blocks. While a block streams, each finished
+    /// sentence is spoken as soon as `SentenceStream` emits it (it holds back open
+    /// Markdown structures); the final snapshot speaks only the remainder. A block
+    /// whose spoken opening was rewritten stops narrating, so nothing repeats.
+    /// The complete original stays in chat while narration omits artifacts.
     public func consume(_ timeline: [TimelineItem], running: Bool) {
-        guard isSessionActive, state == .answering || state == .speaking else { return }
+        guard isSessionActive, heldUtterance == nil, state == .answering || state == .speaking else { return }
         if running {
             drainTask?.cancel(); drainTask = nil
             state = .answering
         }
         for item in timeline {
-            guard case .streamingText(let id, let text, let final) = item, final || !running else { continue }
-            guard spoken[id] == nil else { continue }
-            spoken[id] = text
-            let words = SpeechText.narration(from: text).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !words.isEmpty {
-                replyNarration = String(Self.join(replyNarration, words).suffix(8000))
-                if !hasQueuedReplySpeech {
-                    VoiceDiagnostics.record(.replyTextQueued)
-                    hasQueuedReplySpeech = true
+            switch item {
+            case .streamingText(let id, let text, let final):
+                guard spoken[id] == nil else { continue }
+                if running && !final {
+                    var stream = streams[id] ?? SentenceStream()
+                    let sentences = stream.feed(text)
+                    streams[id] = stream
+                    sentences.forEach(speakAnswer)
+                    if narratesWork, !sentences.isEmpty { blocksSpokenWhileStreaming.insert(id) }
+                } else {
+                    spoken[id] = text
+                    let before = linesSpoken
+                    if var stream = streams.removeValue(forKey: id) {
+                        // Empty after a rewrite: the final text would repeat the opening.
+                        stream.finish(text).forEach(speakAnswer)
+                    } else {
+                        speakAnswer(SpeechText.narration(from: text))
+                    }
+                    let streamed = blocksSpokenWhileStreaming.remove(id) != nil
+                    if narratesWork, running, streamed || linesSpoken != before {
+                        interimLinesQueued += 1
+                        VoiceDiagnostics.record(.interimLineQueued)
+                    }
                 }
-                audio.speak(words)
+            case .tool(let id, let name, _, _, true) where running:
+                guard !cuedTools.contains(id) else { continue }
+                cuedTools.insert(id)
+                cancelAcknowledgement()
+                if narratesWork {
+                    guard VoiceCuePhrases.cuesForTool(named: name) else { continue }
+                    toolStartedAt[id] = uptime(); scheduleFallback(id: id, name: name); continue
+                }
+                guard !answerStarted else { VoiceDiagnostics.record(.cueSuppressedAnswer); continue }
+                guard !hasPendingApproval() else { VoiceDiagnostics.record(.cueSuppressedApproval); continue }
+                playCue(.toolProgress(name))
+            case .tool(let id, _, _, _, false) where running:
+                // First sight of a tool that has already finished: no cue (nothing is running to narrate).
+                if !cuedTools.contains(id) { cuedTools.insert(id); VoiceDiagnostics.record(.cueToolSeenFinished) }
+            default: continue
             }
         }
+        if narratesWork {
+            runningToolIDs = running ? Set(timeline.compactMap { item in
+                if case .tool(let id, _, _, _, true) = item { id } else { nil }
+            }) : []
+        }
+    }
+
+    /// Narrated turns: the canned tool cue plays only if no line covered the tool start.
+    private func scheduleFallback(id: String, name: String) {
+        let request = generation
+        let wait = sleep
+        fallbackTasks[id]?.cancel()
+        // The set is refreshed after the loop; this tool is running by definition.
+        runningToolIDs.insert(id)
+        fallbackTasks[id] = Task { [weak self] in
+            await wait(Self.narrationFallbackDelay)
+            guard let self, !Task.isCancelled, self.generation == request else { return }
+            self.fallbackTasks[id] = nil
+            guard self.isSessionActive, self.heldUtterance == nil, self.state == .answering, self.runningToolIDs.contains(id) else { return }
+            let started = self.toolStartedAt[id] ?? 0
+            if let line = self.lastLineAt, line >= started - Self.narrationFallbackDelay { return }
+            guard VoiceCuePhrases.cuesForTool(named: name) else { return }
+            guard !self.hasPendingApproval() else { VoiceDiagnostics.record(.cueSuppressedApproval); return }
+            VoiceDiagnostics.record(.cueFallbackFired)
+            self.playCue(.toolProgress(name))
+        }
+    }
+
+    private func resetNarration() {
+        lastLineAt = nil; toolStartedAt = [:]; runningToolIDs = []
+        blocksSpokenWhileStreaming = []; linesSpoken = 0; interimLinesQueued = 0
+        fallbackTasks.values.forEach { $0.cancel() }; fallbackTasks = [:]
+    }
+
+    private func speakAnswer(_ narration: String) {
+        let words = narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return }
+        linesSpoken += 1
+        if narratesWork { lastLineAt = uptime() } else { answerStarted = true }
+        cancelAcknowledgement()
+        appendReplyNarration(words)
+        if !hasQueuedReplySpeech {
+            VoiceDiagnostics.record(.replyTextQueued)
+            hasQueuedReplySpeech = true
+        }
+        audio.speak(words)
+    }
+
+    /// At most one cue per `cueInterval`, across acknowledgements and tool cues.
+    /// The phrase joins `replyNarration` so the self-echo check can recognise it.
+    private func playCue(_ cue: VoiceCue) {
+        VoiceDiagnostics.record(.cueRequested)
+        let now = uptime()
+        if let last = lastCueAt, now - last < Self.cueInterval { VoiceDiagnostics.record(.cueSuppressedInterval); return }
+        lastCueAt = now
+        var variant = 0
+        if cue == .acknowledgement {
+            variant = acknowledgementVariant
+            acknowledgementVariant = (acknowledgementVariant + 1) % VoiceCuePhrases.acknowledgements.count
+        }
+        let phrase = VoiceCuePhrases.phrase(for: cue, variant: variant)
+        appendReplyNarration(phrase)
+        audio.speakCue(cue, phrase: phrase)
+    }
+
+    private func appendReplyNarration(_ words: String) {
+        replyNarration = String(Self.join(replyNarration, words).suffix(8000))
+    }
+
+    private func scheduleAcknowledgement() {
+        acknowledgementTask?.cancel()
+        let request = generation
+        let wait = sleep
+        acknowledgementTask = Task { [weak self] in
+            await wait(Self.acknowledgementDelay)
+            guard let self, !Task.isCancelled, self.generation == request else { return }
+            self.acknowledgementTask = nil
+            guard self.isSessionActive, self.heldUtterance == nil, self.state == .answering else { return }
+            guard !self.answerStarted else { VoiceDiagnostics.record(.cueSuppressedAnswer); return }
+            guard !self.hasPendingApproval() else { VoiceDiagnostics.record(.cueSuppressedApproval); return }
+            self.playCue(.acknowledgement)
+        }
+    }
+
+    private func cancelAcknowledgement() {
+        acknowledgementTask?.cancel(); acknowledgementTask = nil
+    }
+
+    private func resetReplySpeech() {
+        spoken = [:]; streams = [:]; hasQueuedReplySpeech = false
     }
 
     /// Call only for the completed voice run, including replies completed before
     /// the UI observed running=true. The supplied timeline is its final snapshot.
     public func agentDidComplete(_ timeline: [TimelineItem]) {
-        guard isSessionActive else { return }
+        guard isSessionActive, heldUtterance == nil else { return }
         if state == .transcribing, isSubmitting { pendingCompletion = timeline; return }
         guard state == .answering || state == .speaking else { return }
         consume(timeline, running: false)
@@ -432,19 +750,36 @@ public extension ConversationAudio {
         stopAudio()
         VoiceDiagnostics.record(.paused)
         state = .paused
+        releaseMicrophoneIfHeld()
+        if let words = heldUtterance {
+            // Held words are never dropped on Pause: keep them as an unsent draft.
+            heldUtterance = nil; captureNotice = nil
+            saveHeldDraft(words)
+            VoiceDiagnostics.record(.heldUtteranceSaved)
+            problem = "Your words are saved as an unsent draft."
+        }
     }
 
+    /// "Session paused · Mic off" and an ended session must mean the microphone is released. `stopAudio()` does
+    /// that; this checks it and, if a capture is somehow still held, logs it and releases it again.
+    private func releaseMicrophoneIfHeld() {
+        guard audio.holdsMicrophone else { return }
+        VoiceDiagnostics.record(.microphoneHeldWhileIdle)
+        audio.cancel()
+    }
     private func stopAudio() {
         generation += 1
         activityWatchdog?.cancel(); activityWatchdog = nil; endpointCountdown = nil; lastActivityAt = nil; activityStartedAt = nil
         drainTask?.cancel(); drainTask = nil
-        audio.cancel(); audio.silence(); spoken = [:]; hasQueuedReplySpeech = false; isSubmitting = false; pendingCompletion = nil
+        cancelAcknowledgement(); resetNarration()
+        audio.cancel(); audio.silence(); resetReplySpeech(); isSubmitting = false; pendingCompletion = nil
     }
 
     public func cancel() { resetSession(recordEvent: true) }
     private func resetSession(recordEvent: Bool) {
         if recordEvent, isSessionActive { VoiceDiagnostics.record(.cancelled) }
         stopAudio(); isMicrophoneMuted = false; audio.setInputMuted(false); isSessionActive = false; state = .off
-        continuingDraft = ""; capturedText = ""; captureNotice = nil
+        releaseMicrophoneIfHeld()
+        continuingDraft = ""; capturedText = ""; captureNotice = nil; heldUtterance = nil
     }
 }

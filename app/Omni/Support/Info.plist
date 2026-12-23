@@ -13,12 +13,19 @@
 	</dict>
 	<key>CFBundleURLTypes</key>
     <array><dict><key>CFBundleURLSchemes</key><array><string>omni</string></array></dict></array>
+	<!-- "Open in Comms" on a draft card: asking whether Comms is installed (iOS canOpenURL). -->
+	<key>LSApplicationQueriesSchemes</key>
+	<array><string>comms</string></array>
 	<!-- Only Apple's standard HTTPS/TLS: exempt from export documentation. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Omni uses Face ID to unlock private conversations and confirm actions you approve.</string>
+	<key>NSCameraUsageDescription</key><string>Take a photo to attach to a message for Omni.</string>
 	<key>NSMicrophoneUsageDescription</key><string>Talk to Omni using the microphone. On Mac, you can also choose to enable local Hey Omni listening.</string>
+	<!-- iOS: a voice conversation he started keeps running when he leaves the app or locks the phone. Ignored on macOS. -->
+	<key>UIBackgroundModes</key>
+	<array><string>audio</string></array>
 	<key>NSSpeechRecognitionUsageDescription</key><string>Recognize your speech on this device for voice conversations and optional Hey Omni activation on Mac.</string>
 </dict>
 </plist>

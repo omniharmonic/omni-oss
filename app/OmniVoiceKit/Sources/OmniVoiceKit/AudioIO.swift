@@ -119,12 +119,24 @@ final class CaptureFile: @unchecked Sendable {
     private let inputGate = CaptureInputGate()
     private var completedHadInput = false
     public var hasRecordedInput: Bool { file?.hasRecordedInput ?? completedHadInput }
+    /// The capture engine is running (the microphone is open).
+    public var isEngineRunning: Bool { engine.isRunning }
+    /// After the engine was stopped under a playing reply (a route or format change): drop what the player held
+    /// and start the engine again. Throws when capture is gone or the engine will not start.
+    public func restartPlayback() throws {
+        playbackQueue.cancel(); player.stop()
+        guard file != nil else { throw SpeechPlaybackFailure.captureMissing }
+        if !engine.isRunning { engine.prepare(); try engine.start() }
+        guard engine.isRunning else { throw SpeechPlaybackFailure.engineInactiveAfterReconnect }
+    }
     public func setInputMuted(_ muted: Bool) {
         inputGate.setMuted(muted)
         if muted { file?.discardLeadIn() }
     }
     private var starting = false
     private var generation: UInt64 = 0
+    /// Runs when the first attempt to start the microphone's audio session failed and it is being tried again.
+    public var activationRetried: (@Sendable (CaptureActivationReason) -> Void)?
     private let permission: (@MainActor () async -> Bool)?
     public init() { permission = nil; engine.attach(player) }
     init(permission: @escaping @MainActor () async -> Bool) { self.permission = permission; engine.attach(player) }
@@ -156,14 +168,24 @@ final class CaptureFile: @unchecked Sendable {
                 activity(.unavailable("The local speech detector could not be prepared. Use Send turn. Automatic mode may need a model download."))
             }
         }
-        var tapInstalled = false
-        var capture: CaptureFile?
-        do {
-            #if os(iOS)
+        #if os(iOS)
+        // One retry after a moment, and a full release on failure (never a half-started session).
+        try await CaptureSessionActivation.run(activate: {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setActive(true)
-            #endif
+        }, release: {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }, retried: activationRetried)
+        // Stopped or replaced while waiting to retry: release what was just activated.
+        guard requestGeneration == generation, !Task.isCancelled else {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            throw CancellationError()
+        }
+        #endif
+        var tapInstalled = false
+        var capture: CaptureFile?
+        do {
             let input = engine.inputNode
             try input.setVoiceProcessingEnabled(true)
             let format = input.outputFormat(forBus: 0)
@@ -262,7 +284,17 @@ final class CaptureFile: @unchecked Sendable {
         captureReadiness?.invalidate(); captureReadiness = nil
         generation &+= 1
         speechActivity?.stop(); speechActivity = nil
-        guard let capture = file else { return }
+        guard let capture = file else {
+            // No recording is known, so nothing should be running. If the engine is, stop it and
+            // release the session: "Mic off" must always mean the microphone is released.
+            if engine.isRunning {
+                player.stop(); engine.stop(); engine.inputNode.removeTap(onBus: 0)
+                #if os(iOS)
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                #endif
+            }
+            return
+        }
         playbackQueue.cancel(); player.stop(); engine.stop(); engine.inputNode.removeTap(onBus: 0); completedRecordings = capture.recordings(); completedHadInput = capture.hasRecordedInput; file = nil
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

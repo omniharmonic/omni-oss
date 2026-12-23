@@ -49,12 +49,19 @@ public struct SettingsView: View {
                         Text("The device is revoked on the server. The server address is kept.")
                     }
             }
-            if let skills = app.session?.skills {
-                Section("Agent") { NavigationLink("Skills") { SkillsView(model: skills) } }
+            if let session = app.session {
+                Section("Agent") {
+                    NavigationLink("Default Model") { DefaultModelView(model: session.defaultModel).modifier(SettingsPage()) }
+                        .accessibilityIdentifier("settings.default-model")
+                    if let skills = session.skills {
+                        NavigationLink("Skills") { SkillsView(model: skills).modifier(SettingsPage()) }
+                            .accessibilityIdentifier("settings.skills")
+                    }
+                }
             }
             if let nudges = app.session?.nudges {
                 Section("Attention") {
-                    NavigationLink("Proactivity, audit and snoozed items") { AttentionSettingsView(center: nudges) }
+                    NavigationLink("Proactivity, audit and snoozed items") { AttentionSettingsView(center: nudges).modifier(SettingsPage()) }
                         .accessibilityIdentifier("settings.attention")
                 }
             }
@@ -123,7 +130,7 @@ public struct SettingsView: View {
                 DiagnosticsSection(log: log)
             }
             Section {
-                Text("Omni \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev") (build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev")). Models are chosen on the server, not here.")
+                Text("Omni \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev") (build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev")). The agent’s default model is under Agent, Default Model; one conversation’s model is under its message box.")
                     .font(.footnote)
                     .foregroundStyle(Color.quietText)
             }
@@ -164,6 +171,39 @@ public struct SettingsView: View {
     }
 }
 
+#if os(macOS)
+/// The Mac's Settings window (⌘,). Settings' Agent and Attention rows are NavigationLinks,
+/// and SwiftUI draws a NavigationLink with no navigation stack around it greyed out and does
+/// nothing when it is clicked: without this stack Default Model, Skills and Proactivity could
+/// not be opened on the Mac at all (2026-12-09). The iPhone and iPad sheet has its own stack
+/// (`SettingsSheet`).
+public struct SettingsWindow: View {
+    private let app: AppModel
+
+    public init(app: AppModel) {
+        self.app = app
+    }
+
+    public var body: some View {
+        NavigationStack {
+            SettingsView(app: app)
+        }
+    }
+}
+#endif
+
+/// A page opened from Settings. On the Mac the Settings window takes the size of what it
+/// shows, and a pushed Form has no height of its own: give it the Settings width and room.
+struct SettingsPage: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.frame(width: 460).frame(minHeight: 480)
+        #else
+        content
+        #endif
+    }
+}
+
 /// Development builds only: the app's last requests — method, path, status and the server's
 /// error code; never a token or a body — to copy and paste when something fails.
 struct DiagnosticsSection: View {
@@ -199,7 +239,7 @@ struct DiagnosticsSection: View {
             let row = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout())
             row {
                 Button(copied ? "Copied" : "Copy All") {
-                    Self.copy(log.text)
+                    Pasteboard.copy(log.text)
                     copied = true
                     Task {
                         try? await Task.sleep(for: .seconds(2))
@@ -234,19 +274,11 @@ struct DiagnosticsSection: View {
         .caption
         #endif
     }
-
-    private static func copy(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
-        UIPasteboard.general.string = text
-        #endif
-    }
 }
 
-/// The Mac menu commands: ⌘N new chat, ⌘F search, ⌘. stop, ⌘R refresh. (⌘, is the
-/// Settings scene's own.)
+/// The Mac menu commands (and an iPad keyboard's): ⌘N new chat, ⇧⌘N talk, ⌘1–3 the places in the
+/// sidebar, ⌘F search, ⌘. stop, ⌘R refresh. (⌘, is the Settings scene's own.) An item that cannot
+/// run now stays in its place, dimmed.
 public struct OmniCommands: Commands {
     private let app: AppModel
 
@@ -254,16 +286,32 @@ public struct OmniCommands: Commands {
         self.app = app
     }
 
+    private var unavailable: Bool { app.session == nil || PrivacyLock.shared.locked }
+
     public var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Chat") { app.session?.requestNewThread() }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(app.session == nil || PrivacyLock.shared.locked)
+                .disabled(unavailable)
+            Button("New Voice Chat") { app.session?.requestNewVoice() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(unavailable)
         }
         CommandGroup(after: .textEditing) {
             Button("Search Threads") { app.session?.requestSearch() }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(app.session == nil || PrivacyLock.shared.locked)
+                .disabled(unavailable)
+        }
+        CommandMenu("Go") {
+            Button("Today") { app.session?.openExternal(.today) }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(unavailable)
+            Button("Needs You") { app.session?.openExternal(.needsYou) }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(unavailable)
+            Button("Recurring") { app.session?.openExternal(.recurring) }
+                .keyboardShortcut("3", modifiers: .command)
+                .disabled(unavailable)
         }
         CommandMenu("Thread") {
             Button("Stop") { Task { await app.session?.stopCurrentTurn() } }
@@ -273,7 +321,7 @@ public struct OmniCommands: Commands {
                 Task { await app.session?.refreshVisible() }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(app.session == nil || PrivacyLock.shared.locked)
+            .disabled(unavailable)
         }
     }
 }

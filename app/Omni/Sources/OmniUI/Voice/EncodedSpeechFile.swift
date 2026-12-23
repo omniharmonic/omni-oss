@@ -7,6 +7,8 @@ import AudioToolbox
 final class EncodedSpeechFile {
     private let file: ExtAudioFileRef
     let format: AVAudioFormat
+    /// The file's length in seconds, from its frame count at the source sample rate; nil when the decoder cannot say.
+    let durationSeconds: Double?
     private let maximumFrames: Int64
     private var total: Int64 = 0
     private var ended = false
@@ -25,6 +27,10 @@ final class EncodedSpeechFile {
                   let format = AVAudioFormat(standardFormatWithSampleRate: source.mSampleRate, channels: source.mChannelsPerFrame) else { throw Failure.invalidFormat }
             var client = format.streamDescription.pointee
             try Self.check(ExtAudioFileSetProperty(opened, kExtAudioFileProperty_ClientDataFormat, UInt32(MemoryLayout.size(ofValue: client)), &client))
+            var frames: Int64 = 0
+            var framesSize = UInt32(MemoryLayout.size(ofValue: frames))
+            let lengthStatus = ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileLengthFrames, &framesSize, &frames)
+            durationSeconds = lengthStatus == noErr && frames > 0 ? Double(frames) / source.mSampleRate : nil
             self.file = opened; self.format = format
             maximumFrames = Int64(source.mSampleRate * maximumSeconds)
         } catch { ExtAudioFileDispose(opened); throw error }

@@ -14,8 +14,8 @@ enum CardMetrics {
     #else
     static let minTouch: CGFloat = 0
     #endif
-    static let corner: CGFloat = 14
-    static let optionCorner: CGFloat = 10
+    static let corner = Metrics.cornerCard
+    static let optionCorner = Metrics.cornerInset
 }
 
 extension View {
@@ -99,6 +99,9 @@ struct CardView: View {
     @State private var instruction = ""
     @State private var showsSources = false
     @State private var draftUnavailable = false
+    /// Counted for the touch that answers a choice (iPhone).
+    @State private var choices = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let card = cards.card(for: id) { content(card) }
@@ -155,6 +158,7 @@ struct CardView: View {
         .background(.background, in: RoundedRectangle(cornerRadius: CardMetrics.corner))
         .overlay(RoundedRectangle(cornerRadius: CardMetrics.corner).strokeBorder(focused ? AnyShapeStyle(Color.omniAccent) : AnyShapeStyle(.separator), lineWidth: focused ? 2 : 1))
         .disabled(cards.isBusy(card.id))
+        .sensoryFeedback(.selection, trigger: choices)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(CardText.kindLabel(card.kind)): \(card.headline)")
         .accessibilityIdentifier("card.\(card.id)")
@@ -181,7 +185,7 @@ struct CardView: View {
     /// One line of facts; a tap shows where each comes from.
     @ViewBuilder private func contextLine(_ card: OmniCard) -> some View {
         if !card.context.isEmpty {
-            Button { showsSources.toggle() } label: {
+            Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showsSources.toggle() } } label: {
                 Text(card.contextLine)
                     .font(.callout).foregroundStyle(Color.quietText)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
@@ -216,7 +220,7 @@ struct CardView: View {
 
     private func optionButton(_ card: OmniCard, _ option: OmniCard.Option, fullWidth: Bool) -> some View {
         let recommended = option.id == card.recommended
-        return Button { Task { await cards.choose(card.id, optionID: option.id) } } label: {
+        return Button { choices += 1; Task { await cards.choose(card.id, optionID: option.id) } } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if recommended { Image(systemName: "star.fill").font(.caption).accessibilityHidden(true) }
                 VStack(alignment: .leading, spacing: 2) {
@@ -264,16 +268,16 @@ struct CardView: View {
     @ViewBuilder private func draftReady(_ card: OmniCard) -> some View {
         if let approvalID = card.latestApprovalID {
             if approvals.card(for: approvalID) != nil {
-                ApprovalCardView(center: approvals, id: approvalID, warning: card.sourceChanged ? CardText.sourceChanged : nil)
+                ApprovalCardView(center: approvals, id: approvalID, warning: card.sourceChanged ? CardText.sourceChanged : nil, inCard: true)
             } else if draftUnavailable {
                 VStack(alignment: .leading, spacing: CardMetrics.optionSpacing) {
                     Label("Couldn’t load the draft.", systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Color.warningText).fixedSize(horizontal: false, vertical: true)
-                    Button("Try again") { draftUnavailable = false }
+                    Button("Try Again") { draftUnavailable = false }
                         .touchTarget()
                         .accessibilityIdentifier("card.\(card.id).draftRetry")
                 }
             } else {
-                Label("Loading the draft…", systemImage: "doc.text").font(.callout).foregroundStyle(Color.quietText)
+                PlaceholderRows(label: "Loading the draft", count: 2)
                     .task(id: approvalID) {
                         let outcome = await approvals.loadDraft([approvalID])
                         if outcome != .cancelled { draftUnavailable = outcome == .failed }
@@ -351,7 +355,7 @@ struct DraftPreview: View {
             }
             if let body = content.body {
                 Text(body).font(.callout).lineLimit(expanded ? nil : 4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
+                Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
                     .buttonStyle(.borderless).font(.callout).touchTarget()
             }
         }

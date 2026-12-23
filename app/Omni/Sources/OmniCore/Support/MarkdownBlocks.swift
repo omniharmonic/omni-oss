@@ -1,4 +1,5 @@
 import Foundation
+import OmniClient
 
 /// One block of an answer, ready to draw: a paragraph, a heading, a list item, a code block,
 /// a rule or a table — with its inline styling (bold, italic, code, links) already applied.
@@ -17,6 +18,11 @@ public struct MarkdownBlock: Equatable, Sendable {
         case rule
         /// `rows[0]` is the header row.
         case table
+        /// A picture, video or sound Omni saved into the vault, on a paragraph of its own:
+        /// `![alt](/api/attachments/a_…)` (`kind` `.image`), `[▶ alt](/api/attachments/a_…)`
+        /// (`.video`) or `[♪ alt](/api/attachments/a_…)` (`.audio`). `kind` is only the markdown's hint; the view decides by the loaded type.
+        /// The block's `text` is the alt, so VoiceOver and copying read the title.
+        case media(attachmentID: String, alt: String, kind: MediaKind)
     }
 
     public enum ListMarker: Equatable, Sendable {
@@ -207,6 +213,11 @@ public enum MarkdownBlocks {
 
         mutating func finish() -> [MarkdownBlock] {
             for index in blocks.indices {
+                if let media = MarkdownBlocks.media(in: blocks[index]) {
+                    blocks[index].kind = media
+                    if case .media(_, let alt, _) = media { blocks[index].text = AttributedString(alt) }
+                    continue
+                }
                 switch blocks[index].kind {
                 case .code:
                     // The parser ends a code block with its last newline.
@@ -225,6 +236,69 @@ public enum MarkdownBlocks {
             }
             return blocks
         }
+    }
+
+    // MARK: Vault media
+
+    /// The attachment id when `url` is exactly a relative attachment path,
+    /// `/api/attachments/a_` + 22 of `A–Z a–z 0–9 _ -` (no host, query, fragment or extra
+    /// segment).
+    static func attachmentID(_ url: URL?) -> String? {
+        let prefix = "/api/attachments/"
+        guard let url, url.scheme == nil, url.host == nil else { return nil }
+        let path = url.absoluteString
+        guard path.hasPrefix(prefix) else { return nil }
+        let id = String(path.dropFirst(prefix.count))
+        return OmniClient.isAttachmentID(id) ? id : nil
+    }
+
+    /// `.media` when `block` is a top-level paragraph that is exactly one attachment image, or
+    /// exactly one `▶ ` or `♪ ` link to an attachment. Works on the parser's structure, not on the
+    /// source text, so code spans, code blocks and tables (other kinds) never qualify, and a
+    /// title with a lone `(` or `)` is read whole.
+    static func media(in block: MarkdownBlock) -> MarkdownBlock.Kind? {
+        guard block.kind == .paragraph, block.listDepth == 0, block.quoteDepth == 0, block.marker == nil else { return nil }
+        let text = block.text
+        var image: URL??
+        var link: URL??
+        // A blank run that is not part of the image or link, once one has started: whatever
+        // comes after it is a second item (two pictures side by side), not this one.
+        var gap = false
+        for run in text.runs {
+            let words = String(text[run.range].characters)
+            if words.allSatisfy(\.isWhitespace) {
+                if image != nil, run.imageURL == nil, run.link == nil { gap = true }
+                continue
+            }
+            if gap || run.inlinePresentationIntent?.contains(.code) == true { return nil }
+            // Every run with words must carry the same image URL (or the same link URL).
+            if image == nil { image = .some(run.imageURL) } else if image! != run.imageURL { return nil }
+            if link == nil { link = .some(run.link) } else if link! != run.link { return nil }
+        }
+        let alt = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (image ?? nil, link ?? nil) {
+        case (let url?, nil):
+            guard let id = attachmentID(url), !alt.isEmpty else { return nil }
+            return .media(attachmentID: id, alt: alt, kind: .image)
+        case (nil, let url?):
+            guard let id = attachmentID(url) else { return nil }
+            if let title = glyphTitle(alt, glyph: "\u{25B6}") { return .media(attachmentID: id, alt: title, kind: .video) }
+            if let title = glyphTitle(alt, glyph: "\u{266A}") { return .media(attachmentID: id, alt: title, kind: .audio) }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// `▶ title` / `♪ title` (the glyph may carry a variation selector) → `title`.
+    private static func glyphTitle(_ text: String, glyph: Unicode.Scalar) -> String? {
+        var rest = Substring(text)
+        guard rest.unicodeScalars.first == glyph else { return nil }
+        rest = Substring(rest.unicodeScalars.dropFirst())
+        if let first = rest.unicodeScalars.first, first == "\u{FE0E}" || first == "\u{FE0F}" { rest = Substring(rest.unicodeScalars.dropFirst()) }
+        guard let space = rest.first, space.isWhitespace else { return nil }
+        let title = rest.trimmingCharacters(in: .whitespaces)
+        return title.isEmpty ? nil : title
     }
 
     // MARK: Bare links

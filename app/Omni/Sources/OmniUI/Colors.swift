@@ -15,6 +15,9 @@ enum Palette {
     /// The accent: the system blue, a step deeper on light backgrounds, so that blue text and
     /// white text on a blue button both read clearly.
     static let accent: (light: RGB, dark: RGB) = ((0.00, 0.36, 0.82), (0.36, 0.66, 1.00))
+    /// The filled button: white words on it read in both appearances (the dark accent is made to be
+    /// read ON black, and is too light to carry white).
+    static let accentFill: (light: RGB, dark: RGB) = ((0.00, 0.36, 0.82), (0.00, 0.42, 0.90))
 
     /// WCAG 2 contrast ratio between two sRGB colours.
     static func contrast(_ a: RGB, _ b: RGB) -> Double {
@@ -30,6 +33,7 @@ extension Color {
     static let warningText = adaptive(Palette.warning)
     static let failureText = adaptive(Palette.failure)
     static let omniAccent = adaptive(Palette.accent)
+    static let omniAccentFill = adaptive(Palette.accentFill)
 
     private static func adaptive(_ pair: (light: Palette.RGB, dark: Palette.RGB)) -> Color {
         #if os(macOS)
@@ -43,5 +47,12 @@ extension Color {
             return UIColor(red: c.r, green: c.g, blue: c.b, alpha: 1)
         })
         #endif
+    }
+}
+
+extension View {
+    /// The one filled button of a view.
+    func prominentButton() -> some View {
+        buttonStyle(.borderedProminent).tint(Color.omniAccentFill)
     }
 }

@@ -209,7 +209,11 @@ final class AppModelTests: XCTestCase {
         auth = FakeAuth(hasToken: true)
         let app = make()
         await app.start()
+        // A picture loaded for this account…
+        MediaCache.shared.put("a_0123456789abcdefABCD_-", data: Data([1]), mime: "image/png")
         await app.signOut()
+        // …is not kept for the next one.
+        XCTAssertFalse(MediaCache.shared.contains("a_0123456789abcdefABCD_-"))
         XCTAssertEqual(auth.signOuts, 1)
         XCTAssertEqual(app.phase, .signedOut(notice: "Signed out."))
         XCTAssertNil(app.session)
@@ -377,6 +381,8 @@ final class SessionModelTests: XCTestCase {
         let started = await session.startThread(prompt: "call Dana")
         XCTAssertTrue(started)
         XCTAssertEqual(session.destination, .thread("new"))
+        // The agent stores the first message only once its turn runs: until then it is on screen anyway.
+        guard case .message(_, .user, "call Dana", _)? = session.threadModel(for: "new").timeline.first else { return XCTFail("the prompt is not shown") }
         session.requestSearch()
         XCTAssertEqual(session.searchRequests, 1)
         XCTAssertFalse(session.canStopCurrentTurn)
@@ -424,7 +430,7 @@ final class TodayAndJobsTests: XCTestCase {
         service.todays(.success(Fixture.decode([
             "date": "2026-10-08",
             "agenda": NSNull(),
-            "tasks": [["noteId": "n1", "title": "Send Kevin the Buoy spec", "status": "pending", "due": "2026-10-08"]],
+            "tasks": [["noteId": "n1", "title": "Send Kevin the Pump spec", "status": "pending", "due": "2026-10-08"]],
             "taskIdentity": "person",
             "needsYou": ["approvals": [Fixture.approvalJSON("apr1")], "nudges": []],
             "inFlight": [["id": "t1", "title": "Venue research", "state": "working", "lastActivityAt": "2026-10-08T15:00:00.000Z"]],
@@ -438,7 +444,7 @@ final class TodayAndJobsTests: XCTestCase {
         XCTAssertEqual(model.sectionProblems, ["agenda": "Couldn't load the agenda just now. The server couldn't read it from the vault."])
         XCTAssertEqual(model.partialNotice, "Some of Today couldn't be loaded: the agenda. The rest is up to date.")
         XCTAssertTrue(model.hasContent)
-        XCTAssertEqual(model.tasks.map(\.title), ["Send Kevin the Buoy spec"])
+        XCTAssertEqual(model.tasks.map(\.title), ["Send Kevin the Pump spec"])
         XCTAssertEqual(model.inFlight.map(\.id), ["t1"])
         XCTAssertEqual(model.approvalIDs, ["apr1"])
         XCTAssertEqual(approvals.pending.map(\.id), ["apr1"], "Today's approvals are the same cards as everywhere else")

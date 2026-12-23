@@ -54,8 +54,11 @@ public enum PlainLanguage {
             switch f.code {
             case "digest_mismatch": return "The draft changed on the server. Review the latest version."
             case "already_decided": return "This was already decided."
+            case "model_unavailable": return "That model isn’t available to the agent right now."
+            case "model_choice_off": return "This server doesn’t offer a choice of model."
             case "in_progress": return "This is already being sent."
             // The server says why in plain words (who is not on the email, or that an older email has no Cc on record).
+            case "update_app": return f.detail ?? "Update the Omni app to review this draft."
             case "target_changed": return f.detail ?? "This reply would go to someone who isn’t on the original email. Edit the draft or cancel it."
             case "card_changed": return CardText.cardChanged
             case "send_in_flight": return "This draft is being sent, so it can’t be set aside now."
@@ -65,6 +68,14 @@ public enum PlainLanguage {
             switch (f.status, f.code) {
             case (404, _): return "The server couldn't find that. It may have been removed."
             case (410, _): return "This draft expired."
+            // The server names the model that cannot read pictures.
+            case (_, "model_no_vision"): return f.detail ?? "This conversation's model can't read pictures. Choose another model, or remove the picture."
+            case (_, "attachment_not_found"): return "An attachment is no longer available. Attach it again."
+            case (_, "attachments_too_large"): return "Those pictures are too large to send together."
+            case (_, "too_many_attachments"): return "A message can carry at most four pictures and five files."
+            case (_, "too_large"): return "That’s too large to attach. A picture can be 5 MB, a file 25 MB."
+            case (_, "unsupported_type"): return AttachmentText.unsupported
+            case (_, "too_many_uploads"): return "Too many uploads at once. Try again in a moment."
             case (429, _): return "Too many connections are open. Try again in a moment."
             case (400, "hermes_rejected"): return "The agent refused that message."
             default: return "The server refused that request."
@@ -140,5 +151,14 @@ public enum PlainLanguage {
         case .revoked, .notSignedIn: return "Signed out."
         case .forgottenLocally: return "Signed out here. The server couldn't confirm it, so this device may still be listed in Prism → Account → Devices."
         }
+    }
+}
+
+/// Words about attachments that more than one place says.
+public enum AttachmentText {
+    public static let unsupported = "That kind of file can’t be attached. Pictures, PDF, Word, Excel, PowerPoint, text, Markdown, CSV and JSON files can."
+    /// "1.4 MB", "312 KB".
+    public static func size(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 }

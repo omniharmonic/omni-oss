@@ -38,6 +38,7 @@ public enum OmniAppFactory {
             defaultServerURL: defaultServerURL(developmentBuild: developmentBuild),
             confirmation: DeviceOwnerConfirmation(allowWhenUnavailable: developmentBuild),
             diagnostics: diagnostics,
+            drafts: .standard(),
             makeEnvironment: OmniLive.environmentFactory(tokenStore: tokens, flow: flow, diagnostics: diagnostics)
         )
     }

@@ -85,7 +85,7 @@ enum Fixture {
 // MARK: A scripted gateway
 
 /// Answers from queues (the last answer repeats) and records what was asked.
-final class FakeService: OmniService, @unchecked Sendable {
+class FakeService: OmniService, @unchecked Sendable {
     private let lock = NSLock()
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -148,6 +148,7 @@ final class FakeService: OmniService, @unchecked Sendable {
     private var _searches: [String?] = []
     private var _startKeys: [IdempotencyKey] = []
     private var _startTexts: [String] = []
+    private var _startSpoken: [Bool] = []
     private var _streamAfters: [Int] = []
     private var _cancelled: [String] = []
     private var _decides: [DecideCall] = []
@@ -198,6 +199,7 @@ final class FakeService: OmniService, @unchecked Sendable {
     var searches: [String?] { locked { _searches } }
     var startKeys: [IdempotencyKey] { locked { _startKeys } }
     var startTexts: [String] { locked { _startTexts } }
+    var startSpoken: [Bool] { locked { _startSpoken } }
     var streamAfters: [Int] { locked { _streamAfters } }
     var cancelled: [String] { locked { _cancelled } }
     var decides: [DecideCall] { locked { _decides } }
@@ -238,18 +240,114 @@ final class FakeService: OmniService, @unchecked Sendable {
             return Result { try _details.next() }
         }.get()
     }
+    // The model picker.
+    private var _menu: Result<ModelMenu, any Error> = .success(ModelMenu(enabled: false, models: [], hermesDefault: nil))
+    private var _modelAnswer: Result<OmniThread, any Error>?
+    private var _modelCalls: [ModelChoice?] = []
+    var menu: Result<ModelMenu, any Error> {
+        get { locked { _menu } }
+        set { locked { _menu = newValue } }
+    }
+    /// What `setThreadModel` answers; nil = the thread it was asked about, with the choice applied.
+    var modelAnswer: Result<OmniThread, any Error>? {
+        get { locked { _modelAnswer } }
+        set { locked { _modelAnswer = newValue } }
+    }
+    var modelCalls: [ModelChoice?] { locked { _modelCalls } }
+    func models() async throws -> ModelMenu { try locked { _menu }.get() }
+    func setThreadModel(_ id: String, _ choice: ModelChoice?) async throws -> OmniThread {
+        let answer = locked { () -> Result<OmniThread, any Error>? in
+            _modelCalls.append(choice)
+            return _modelAnswer
+        }
+        if let answer { return try answer.get() }
+        var json = Fixture.threadJSON(id)
+        if let choice { json["modelChoice"] = ["provider": choice.provider, "model": choice.model] }
+        return Fixture.decode(json)
+    }
+
+    // Settings → Default Model.
+    private var _defaultAnswer: Result<DefaultModelChange, any Error>?
+    private var _defaultCalls: [ModelChoice] = []
+    /// What `setDefaultModel` answers; nil = unavailable.
+    var defaultAnswer: Result<DefaultModelChange, any Error>? {
+        get { locked { _defaultAnswer } }
+        set { locked { _defaultAnswer = newValue } }
+    }
+    var defaultCalls: [ModelChoice] { locked { _defaultCalls } }
+    func setDefaultModel(_ choice: ModelChoice) async throws -> DefaultModelChange {
+        let answer = locked { () -> Result<DefaultModelChange, any Error>? in
+            _defaultCalls.append(choice)
+            return _defaultAnswer
+        }
+        guard let answer else { throw PrismError.invalidRequest("no answer set") }
+        return try answer.get()
+    }
+
     func updateThread(_ id: String, _ patch: ThreadPatch) async throws -> OmniThread {
         try locked { () -> Result<OmniThread, any Error> in
             _patchCalls.append("\(id) archived=\(patch.archived.map(String.init) ?? "nil")")
             return Result { try _patches.next() }
         }.get()
     }
-    func startTurn(threadID: String, text: String, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+    func startTurn(threadID: String, text: String, spoken: Bool, idempotencyKey: IdempotencyKey) async throws -> TurnStart {
         try locked { () -> Result<TurnStart, any Error> in
             _startKeys.append(idempotencyKey)
             _startTexts.append(text)
+            _startSpoken.append(spoken)
             return Result { try _starts.next() }
         }.get()
+    }
+    // Attachments: uploads are numbered in the order they arrive.
+    private var _uploadNames: [String] = []
+    private var _uploadSizes: [Int] = []
+    private var _startAttachments: [[String]] = []
+    private var _deletedUploads: [String] = []
+    private var _uploadFailure: (any Error)?
+    private var _uploadReads: [String] = []
+    var uploadNames: [String] { locked { _uploadNames } }
+    var uploadSizes: [Int] { locked { _uploadSizes } }
+    var startAttachments: [[String]] { locked { _startAttachments } }
+    var deletedUploads: [String] { locked { _deletedUploads } }
+    var uploadReads: [String] { locked { _uploadReads } }
+    func failUploads(_ error: (any Error)?) { locked { _uploadFailure = error } }
+    static func uploadID(_ n: Int) -> String { "u_" + String(repeating: "A", count: 21) + String(n) }
+    func uploadImage(_ data: Data, filename: String) async throws -> OmniUpload {
+        try locked { () -> Result<OmniUpload, any Error> in
+            if let error = _uploadFailure { return .failure(error) }
+            _uploadNames.append(filename)
+            _uploadSizes.append(data.count)
+            return .success(OmniUpload(id: Self.uploadID(_uploadNames.count), name: filename, mime: "image/jpeg", size: data.count))
+        }.get()
+    }
+    func uploadFile(_ url: URL, filename: String) async throws -> OmniUpload {
+        let size = (try? Data(contentsOf: url))?.count ?? -1
+        return try locked { () -> Result<OmniUpload, any Error> in
+            if let error = _uploadFailure { return .failure(error) }
+            _uploadNames.append(filename)
+            _uploadSizes.append(size)
+            return .success(OmniUpload(id: Self.uploadID(_uploadNames.count), name: filename, mime: "application/octet-stream", size: size, kind: "file"))
+        }.get()
+    }
+    func uploadData(_ id: String) async throws -> Data {
+        locked { _uploadReads.append(id) }
+        return Data([1, 2, 3])
+    }
+    func deleteUpload(_ id: String) async throws { locked { _deletedUploads.append(id) } }
+
+    // A draft's files (DraftAttachmentTests): what the server's copy holds, or the error it answers.
+    var attachmentData: [String: Data] = [:]
+    var attachmentError: [String: any Error] = [:]
+    var attachmentCalls: [String] = []
+    func approvalAttachment(approval: Approval, attachment: DraftAttachment) async throws -> Data {
+        attachmentCalls.append(attachment.id)
+        if let error = attachmentError[attachment.id] { throw error }
+        guard let data = attachmentData[attachment.id] else { throw PrismError.invalidRequest("no such attachment in this fake") }
+        return data
+    }
+    func startTurn(threadID: String, text: String, spoken: Bool, attachmentIDs: [String], idempotencyKey: IdempotencyKey) async throws -> TurnStart {
+        locked { _startAttachments.append(attachmentIDs) }
+        return try await startTurn(threadID: threadID, text: text, spoken: spoken, idempotencyKey: idempotencyKey)
     }
     func cancelTurn(_ turnID: String) async throws -> TurnCancellation {
         try locked { () -> Result<TurnCancellation, any Error> in

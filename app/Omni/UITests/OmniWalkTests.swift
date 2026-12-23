@@ -504,7 +504,7 @@ final class OmniWalkTests: OmniUITestCase {
 
         if let card = ids["card"] {
             openThread(card)
-            see("Call Dana about the buoy spec")
+            see("Call Dana about the pump spec")
             shot("thread-record-card")
         } else {
             XCTFail("no record-card thread was seeded (Today had no note to point at)")
@@ -655,7 +655,7 @@ final class OmniWalkTests: OmniUITestCase {
     func test12RepresentativeLayouts() throws {
         let ids = try XCTUnwrap(server { backend -> [String] in
             try await backend.reset(keepGone: true)
-            let approval = try await backend.thread("Email Kevin about the buoy spec", "Email Kevin. stub:approval:email")
+            let approval = try await backend.thread("Email Kevin about the pump spec", "Email Kevin. stub:approval:email")
             let card = try await backend.thread("Update the task for Dana", "Update Dana's task. stub:card:sample-note-1")
             try await backend.settle(approval)
             try await backend.settle(card)
@@ -669,7 +669,7 @@ final class OmniWalkTests: OmniUITestCase {
         see("APPROVE")
         shot("layout-approval")
         openThread(ids[1])
-        see("Call Dana about the buoy spec")
+        see("Call Dana about the pump spec")
         shot("layout-record-card")
         composer.tap()
         showKeyboard()

@@ -9,6 +9,12 @@ struct TodayView: View {
     @Environment(\.openURL) private var openURL
     @State private var showingTasks = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// Room for "12:00 PM", so every title starts at the same place.
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .callout) private var timeColumn: CGFloat = 76
+    #else
+    @ScaledMetric(relativeTo: .callout) private var timeColumn: CGFloat = 64
+    #endif
     @Environment(\.navigator) private var navigator
 
     var body: some View {
@@ -22,17 +28,10 @@ struct TodayView: View {
                 }
             }
             if model.phase == .loading {
-                // The first read can take a few seconds (the server reads the calendar and tasks).
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Loading Today…").foregroundStyle(Color.quietText)
-                        Text("The server is reading your calendar and tasks. The first read of the day can take a little while.")
-                            .font(.caption)
-                            .foregroundStyle(Color.quietText)
-                    }
-                }
-                .accessibilityElement(children: .combine)
+                // The first read can take a few seconds (the server reads the calendar and tasks): the
+                // sections it fills hold their place meanwhile.
+                Section("Next") { PlaceholderRows(label: "Loading your calendar", count: 2).padding(.vertical, 6) }
+                Section("Needs you") { PlaceholderRows(label: "Loading what needs you", count: 2, symbols: true).padding(.vertical, 6) }
             }
             if let notice = model.partialNotice {
                 Section {
@@ -59,7 +58,7 @@ struct TodayView: View {
                             .font(.callout.monospacedDigit())
                             .foregroundStyle(Color.quietText)
                             .fixedSize()
-                            .frame(minWidth: large ? nil : 64, alignment: .leading)
+                            .frame(minWidth: large ? nil : timeColumn, alignment: .leading)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title)
                             if let location = item.location, !location.isEmpty {
@@ -71,9 +70,23 @@ struct TodayView: View {
                 }
             }
             Section("Needs you") {
-                let ids = model.approvalIDs.filter { session.approvals.card(for: $0)?.approval.status == .pending }
-                if ids.isEmpty {
+                let needs = session.todayNeedsYou
+                let ids = needs.approvalIDs
+                if needs.isClear {
                     Text("Nothing needs a decision.").foregroundStyle(Color.quietText)
+                        .accessibilityIdentifier("today.needsYou.clear")
+                }
+                // "Confirm speakers" waits in Needs you; Today names it so it is not missed.
+                ForEach(needs.speakerReviews) { review in
+                    Button {
+                        navigator.open(.needsYou)
+                        session.speakers?.presentedID = review.id
+                    } label: {
+                        Label("\(SpeakerText.cardTitle(review)) · \(SpeakerText.cardLine(review))", systemImage: "person.2.wave.2")
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityHint("Opens the speakers to confirm")
+                    .accessibilityIdentifier("today.speakers.\(review.id)")
                 }
                 ForEach(ids, id: \.self) { id in
                     if let card = session.approvals.card(for: id) {
@@ -82,7 +95,7 @@ struct TodayView: View {
                         } label: {
                             Label("Approve: \(card.content.headline)", systemImage: "hand.raised")
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressable)
                         .accessibilityHint("Opens Needs you")
                     }
                 }
@@ -104,7 +117,7 @@ struct TodayView: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable)
                     .accessibilityHint("Opens the thread")
                 }
             }
@@ -118,7 +131,7 @@ struct TodayView: View {
                 ForEach(Array(model.tasks.prefix(5)), id: \.noteId) { task in
                     taskRow(task)
                 }
-                Button("Show all tasks", systemImage: "list.bullet") { showingTasks = true }
+                Button("Show All Tasks", systemImage: "list.bullet") { showingTasks = true }
                     .accessibilityHint("Opens the task list. More tasks can be loaded in pages.")
 
             }
@@ -134,9 +147,12 @@ struct TodayView: View {
                     }
                     if let problem = session.threads.createError { Text(problem).foregroundStyle(Color.failureText) }
                     ForEach(model.expandedTasks, id: \.noteId) { task in taskRow(task) }
-                    if model.isLoadingTasks { ProgressView("Loading tasks…") }
+                    if model.isLoadingTasks {
+                        if model.expandedTasks.isEmpty { PlaceholderRows(label: "Loading tasks", count: 4).padding(.vertical, 6) }
+                        else { ProgressView().controlSize(.small).frame(maxWidth: .infinity).accessibilityLabel("Loading more tasks") }
+                    }
                     else if model.tasksPhase == .loaded, model.tasksNext != nil {
-                        Button("Load more tasks") { Task { await model.loadTasks() } }
+                        Button("Load More Tasks") { Task { await model.loadTasks() } }
                     } else if model.tasksPhase == .loaded, model.expandedTasks.isEmpty {
                         Text("No open tasks.").foregroundStyle(Color.quietText)
                     }
@@ -148,24 +164,24 @@ struct TodayView: View {
             }
         }
         .navigationTitle(Date.now.formatted(.dateTime.weekday(.wide).month().day()))
-        .refreshable { await model.refresh() }
+        .refreshable { await session.refreshToday() }
         #if os(macOS)
         // iPhone and iPad pull the list down to refresh.
-        .toolbar { MacRefreshButton(refreshing: model.isRefreshing && model.hasContent) { Task { await model.refresh() } } }
+        .toolbar { MacRefreshButton(refreshing: model.isRefreshing && model.hasContent) { Task { await session.refreshToday() } } }
         #endif
-        .task { await model.refresh() }
+        .task { await session.refreshToday() }
     }
     @ViewBuilder private func taskRow(_ task: OmniToday.TaskItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
+            // No circle before the title: it reads as a check box, and nothing here completes a task.
             HStack(alignment: .firstTextBaseline) {
-                Image(systemName: "circle").foregroundStyle(Color.quietText).accessibilityHidden(true)
                 Text(task.title)
                 Spacer()
                 if let due = TodayModel.dueText(task.due) ?? task.due.flatMap({ $0.isEmpty ? nil : String($0.prefix(10)) }) { Text(due).font(.caption).foregroundStyle(Color.quietText) }
             }
             let actions = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
             actions {
-                Button(session.taskThreadID(task) != nil ? "Open conversation" : "Run with Omni", systemImage: session.taskThreadID(task) != nil ? "bubble.left" : "play.fill") {
+                Button(session.taskThreadID(task) != nil ? "Open Conversation" : "Run with Omni", systemImage: session.taskThreadID(task) != nil ? "bubble.left" : "play.fill") {
                     Task {
                         if await session.startTask(task), case .thread(let id) = session.destination {
                             showingTasks = false
@@ -175,11 +191,13 @@ struct TodayView: View {
                 }
                 .accessibilityLabel("\(session.taskThreadID(task) != nil ? "Open conversation for" : "Run with Omni:") \(task.title)")
                 .disabled(session.threads.isCreating)
+                .buttonStyle(.borderless)
                 .accessibilityHint(session.taskThreadID(task) != nil ? "Opens the conversation already linked to this task" : "Starts a conversation with this task as context")
                 if let link = PrismSourceLink(web: task.link, noteID: task.noteId) {
-                    Button("Open task") {
+                    Button("Open Task") {
                         SourceLinkOpener.open(link, with: openURL)
                     }
+                    .buttonStyle(.borderless)
                     .contextMenu { Button("Open in Browser") { openURL(link.web) } }
                 }
             }.font(.callout)
@@ -207,11 +225,7 @@ struct JobsView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(Color.quietText)
             }
             if model.phase == .loading, model.jobs.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading recurring jobs…").foregroundStyle(Color.quietText)
-                }
-                .accessibilityElement(children: .combine)
+                PlaceholderRows(label: "Loading recurring jobs", count: 3, symbols: true).padding(.vertical, 6)
             }
             if model.phase == .loaded, model.jobs.isEmpty {
                 Text("No recurring jobs.").foregroundStyle(Color.quietText)
@@ -223,7 +237,7 @@ struct JobsView: View {
                     }
                     if model.canManage {
                         Button(job.noAgent == true || job.script != nil || job.monitorScript != nil || (job.monitor != nil && job.monitor?.isNull != true) ? (job.canEdit == true ? "Edit Script Schedule" : "View Script Schedule") : "Edit Job") { editing = job }
-                            .accessibilityLabel("View \(JobPresentation.name(job))")
+                            .accessibilityHint(JobPresentation.name(job))
                     }
                 }
             }

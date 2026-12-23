@@ -45,7 +45,7 @@ final class AccessibilityAuditTests: OmniUITestCase {
         see("APPROVE")
         audit("thread-with-approval")
         openThread(try XCTUnwrap(ids["card"]))
-        see("Call Dana about the buoy spec")
+        see("Call Dana about the pump spec")
         audit("thread-with-record-card")
         startNewThread()
         wait(composer)

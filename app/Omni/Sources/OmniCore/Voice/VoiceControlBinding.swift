@@ -27,4 +27,9 @@ import Observation
             voice.consume(model.timeline, running: model.isRunning)
         }
     }
+    /// Sends words held during a running turn once it has ended. Task 7 wires the call.
+    public func releaseHeldUtterance(model: ThreadModel) async {
+        guard !model.isRunning else { return }
+        await voice.sendHeldUtterance { await model.sendSpoken($0) }
+    }
 }

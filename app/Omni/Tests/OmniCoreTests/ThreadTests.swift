@@ -166,6 +166,16 @@ final class ThreadListTests: XCTestCase {
         XCTAssertEqual(model.threads.map(\.id), ["new", "old"])
     }
 
+    func testVoiceThreadCreateCarriesSpoken() async {
+        let service = FakeService()
+        service.created(.success(Fixture.decode(["thread": Fixture.threadJSON("a", state: "working"), "turnId": "t1"])), .success(Fixture.decode(["thread": Fixture.threadJSON("b", state: "working"), "turnId": "t2"])))
+        let model = make(service)
+        _ = await model.create(prompt: "p", source: "voice", spoken: true)
+        XCTAssertEqual(service.createdRequests.last?.spoken, true)
+        _ = await model.create(prompt: "p", source: "voice")
+        XCTAssertNil(service.createdRequests.last?.spoken)
+    }
+
     func testCreateWithAnUnclearOutcomeReadsTheListInsteadOfTryingAgain() async {
         let service = FakeService()
         service.lists(.success(Fixture.list([])))
@@ -438,7 +448,7 @@ final class ThreadModelTests: XCTestCase {
             .success(Fixture.detail(messages: [hello, answer]))
         )
         let model = make()
-        model.rememberCreatedVoicePrompt("hello")
+        model.rememberCreatedPrompt("hello")
         XCTAssertEqual(texts(model), ["user:hello"])
         await model.open()
         XCTAssertEqual(texts(model), ["user:hello", "assistant:Hi Alex."])
@@ -635,6 +645,99 @@ final class ThreadModelTests: XCTestCase {
         await eventually { !model.isRunning }
     }
 
+    func testSpokenSendRecordsFlagAndRetryKeepsIt() async {
+        service.details(.success(Fixture.detail(lastSeq: 1, messages: [hello])), .success(Fixture.detail(lastSeq: 2, messages: [hello, answer])))
+        service.starts(.failure(Fixture.unknownOutcome), .success(.replayed(turnId: "turn1", status: "running")))
+        service.streams([.success(Fixture.event(2, .result(ok: true, durationMs: 1, errorCode: nil)))])
+        let model = make()
+        await model.open()
+        let sent = await model.sendSpoken("what is on today")
+        XCTAssertFalse(sent)
+        XCTAssertEqual(model.draft, "")
+        await model.retrySend()
+        await eventually("turn end") { !model.isRunning && model.pendingText == nil }
+        XCTAssertEqual(service.startSpoken, [true, true])
+        XCTAssertEqual(service.startKeys.count, 2)
+        XCTAssertEqual(Set(service.startKeys).count, 1, "the retry resends the same key")
+        XCTAssertEqual(service.startTexts, ["what is on today", "what is on today"])
+    }
+
+    func testTypedSendIsNotSpoken() async {
+        service.details(.success(Fixture.detail(lastSeq: 1, messages: [hello])), .success(Fixture.detail(lastSeq: 2, messages: [hello, answer])))
+        service.starts(.success(.started(turnId: "turn1")))
+        service.streams([.success(Fixture.event(2, turn: "turn1", .result(ok: true, durationMs: 1, errorCode: nil)))])
+        let model = make()
+        await model.open()
+        model.draft = "typed"
+        await model.send()
+        await eventually { !model.isRunning }
+        XCTAssertEqual(service.startSpoken, [false])
+    }
+
+    func testSpokenAlreadyRunningLeavesDraftEmpty() async {
+        service.details(.success(Fixture.detail(lastSeq: 3, messages: [hello])), .success(Fixture.detail(lastSeq: 4, messages: [hello, answer])))
+        service.starts(.success(.alreadyRunning(turnId: "t9")), .success(.alreadyRunning(turnId: "t9")))
+        let stream = service.manualStream()
+        let model = make()
+        await model.open()
+        let sent = await model.sendSpoken("And Friday?")
+        XCTAssertFalse(sent)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertNil(model.pendingText)
+        XCTAssertTrue(model.isRunning)
+        XCTAssertEqual(model.activeTurnID, "t9")
+        stream.yield(Fixture.event(4, turn: "t9", .result(ok: true, durationMs: 1, errorCode: nil)))
+        stream.finish()
+        await eventually { !model.isRunning }
+
+        // A typed send that meets a running turn still hands its text back.
+        service.details(.success(Fixture.detail(lastSeq: 4, messages: [hello, answer])))
+        model.draft = "typed too soon"
+        await model.send()
+        XCTAssertEqual(model.draft, "typed too soon")
+    }
+
+    func testSpokenRejectedReturnsWordsToDraft() async {
+        service.details(.success(Fixture.detail(messages: [hello])))
+        service.starts(.failure(PrismError.rejected(Fixture.failure(400, "hermes_rejected"))))
+        let model = make()
+        await model.open()
+        let sent = await model.sendSpoken("And Friday?")
+        XCTAssertFalse(sent)
+        XCTAssertEqual(model.draft, "And Friday?")
+        XCTAssertNil(model.pendingText)
+        XCTAssertEqual(model.sendState, .idle)
+
+        service.starts(.failure(PrismError.rejected(Fixture.failure(400, "hermes_rejected"))))
+        model.draft = "typed"
+        _ = await model.sendSpoken("more words")
+        XCTAssertEqual(model.draft, "typed more words")
+    }
+
+    func testSpokenSendRefusedByGuardKeepsWordsInDraft() async {
+        service.details(.success(Fixture.detail(messages: [hello])))
+        service.starts(.failure(Fixture.unknownOutcome))
+        let model = make()
+        await model.open()
+        _ = await model.sendSpoken("first")
+        XCTAssertNotNil(model.pendingText, "an unknown outcome keeps the first message")
+        let sent = await model.sendSpoken("And Friday?")
+        XCTAssertFalse(sent)
+        XCTAssertEqual(model.draft, "And Friday?")
+    }
+
+    func testSpokenPendingClearsWhenServerListsWords() async {
+        service.details(.success(Fixture.detail(lastSeq: 1, messages: [hello])), .success(Fixture.detail(lastSeq: 2, messages: [hello, Fixture.message("user", "what is on today", at: "2026-10-08T15:01:00.000Z", id: 3)])))
+        service.starts(.success(.started(turnId: "turn1")))
+        _ = service.manualStream()
+        let model = make()
+        await model.open()
+        await model.sendSpoken("what is on today")
+        XCTAssertEqual(model.pendingText, "what is on today")
+        await model.reload()
+        XCTAssertNil(model.pendingText, "the server lists the owner's words, with no voice guide, so the match clears it")
+    }
+
     func testADefiniteRefusalHandsTheTextBack() async {
         service.details(.success(Fixture.detail(messages: [hello])))
         service.starts(.failure(PrismError.rejected(Fixture.failure(400, "hermes_rejected"))))
@@ -771,5 +874,93 @@ final class ThreadModelTests: XCTestCase {
         await eventually { !model.isRunning }
         XCTAssertEqual(texts(model).filter { $0 == "approval:apr1" }.count, 1)
         XCTAssertEqual(approvals.pending.map(\.id), ["apr1"])
+    }
+}
+
+/// Choosing the model for ONE conversation from the thread screen.
+@MainActor
+final class ThreadModelChoiceTests: XCTestCase {
+    private let service = FakeService()
+    private let claude = ModelChoice(provider: "anthropic", model: "claude-opus-5-5")
+
+    private func make() -> ThreadModel {
+        let sink = ErrorSink {}
+        return ThreadModel(threadID: "t1", service: service, approvals: ApprovalCenter(service: service, sink: sink), sink: sink, sleep: { _ in })
+    }
+    private func menu() -> ModelMenu {
+        ModelMenu(enabled: true, models: [
+            ModelMenuEntry(provider: "openai-codex", providerName: "OpenAI Codex", model: "gpt-5.6-sol", available: true, isHermesDefault: true),
+            ModelMenuEntry(provider: "anthropic", providerName: "Anthropic", model: "claude-opus-5-5", available: true, isHermesDefault: false),
+            ModelMenuEntry(provider: "lmstudio", providerName: "LM Studio", model: "qwen3-14b", available: false, isHermesDefault: false),
+        ], hermesDefault: ModelChoice(provider: "openai-codex", model: "gpt-5.6-sol"))
+    }
+
+    func testNoPickerWhenTheServerOffersNone() async {
+        let model = make()
+        await model.loadModels()
+        XCTAssertFalse(model.offersModelChoice)
+        service.menu = .failure(PrismError.invalidRequest("old server"))
+        await model.loadModels()
+        XCTAssertFalse(model.offersModelChoice, "an error hides the picker; nothing else changes")
+        XCTAssertNil(model.modelProblem)
+    }
+
+    func testChoosingSetsTheThreadsModelAndDefaultClearsIt() async {
+        service.menu = .success(menu())
+        let model = make()
+        await model.loadModels()
+        XCTAssertTrue(model.offersModelChoice)
+        XCTAssertEqual(model.modelLabel, "Default (gpt-5.6-sol)")
+        await model.chooseModel(claude)
+        XCTAssertEqual(service.modelCalls, [claude])
+        XCTAssertEqual(model.thread?.modelChoice, claude)
+        XCTAssertEqual(model.modelLabel, "claude-opus-5-5 · Anthropic")
+        await model.chooseModel(nil)
+        XCTAssertEqual(service.modelCalls, [claude, nil])
+        XCTAssertNil(model.thread?.modelChoice)
+    }
+
+    func testTheChipNamesTheModelAndARefreshFailureKeepsTheList() async {
+        service.menu = .success(menu())
+        let model = make()
+        await model.loadModels()
+        XCTAssertEqual(model.modelChipName, "Default (gpt-5.6-sol)")
+        await model.chooseModel(claude)
+        XCTAssertEqual(model.modelChipName, "claude-opus-5-5")
+        service.menu = .failure(PrismError.invalidRequest("offline"))
+        await model.loadModels()
+        XCTAssertTrue(model.offersModelChoice, "a failed refresh keeps the list already shown")
+        service.menu = .success(ModelMenu(enabled: false, models: [], hermesDefault: nil))
+        await model.loadModels()
+        XCTAssertFalse(model.offersModelChoice, "a server that stops offering a choice hides the chip")
+    }
+
+    func testAMenuEntrySaysTheProviderAndWhyItCannotBeChosen() {
+        func entry(_ available: Bool, _ reason: String?) -> ModelMenuEntry {
+            ModelMenuEntry(provider: "lmstudio", providerName: "LM Studio", model: "qwen3-14b", available: available, isHermesDefault: false, reason: reason)
+        }
+        XCTAssertEqual(entry(true, nil).menuDetail, "LM Studio")
+        XCTAssertEqual(entry(false, "provider_not_signed_in").menuDetail, "LM Studio — not signed in")
+        XCTAssertEqual(entry(false, "model_not_listed").menuDetail, "LM Studio — not offered by the provider right now")
+        XCTAssertEqual(entry(false, "provider_unknown").menuDetail, "LM Studio — provider not set up")
+        XCTAssertEqual(entry(false, nil).menuDetail, "LM Studio — not available")
+        XCTAssertEqual(entry(false, "something_new").menuDetail, "LM Studio — not available")
+    }
+
+    func testAModelTheAgentCannotReachIsNotSent() async {
+        service.menu = .success(menu())
+        let model = make()
+        await model.loadModels()
+        await model.chooseModel(ModelChoice(provider: "lmstudio", model: "qwen3-14b"))
+        XCTAssertTrue(service.modelCalls.isEmpty)
+    }
+
+    func testARefusalIsSaidInPlainWords() async {
+        service.menu = .success(menu())
+        service.modelAnswer = .failure(PrismError.conflict(ServerFailure(status: 409, code: "model_unavailable", detail: nil, body: Data())))
+        let model = make()
+        await model.loadModels()
+        await model.chooseModel(claude)
+        XCTAssertEqual(model.modelProblem, "That model isn’t available to the agent right now.")
     }
 }

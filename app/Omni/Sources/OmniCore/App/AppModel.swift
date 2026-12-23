@@ -45,6 +45,8 @@ public final class AppModel {
     private let deviceLabel: String
     private let confirmation: any SendConfirmation
     private let sleep: @Sendable (Duration) async throws -> Void
+    /// Unsent composer text, kept across relaunches for this server's session.
+    private let drafts: DraftStore
     private var environment: ServerEnvironment?
     private var signInTask: Task<Void, Never>?
     /// Bumped whenever the server or the sign-in changes, so a late callback from an old
@@ -63,6 +65,7 @@ public final class AppModel {
         confirmation: any SendConfirmation = NoSendConfirmation(),
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         diagnostics: DiagnosticsLog? = nil,
+        drafts: DraftStore = DraftStore(),
         makeEnvironment: @escaping EnvironmentFactory
     ) {
         self.diagnostics = diagnostics
@@ -71,8 +74,12 @@ public final class AppModel {
         self.deviceLabel = deviceLabel
         self.confirmation = confirmation
         self.sleep = sleep
+        self.drafts = drafts
         self.makeEnvironment = makeEnvironment
         self.serverText = settings.serverURL() ?? defaultServerURL
+        // A remembered server is looked for as soon as the app starts: the first frame is already
+        // that, never a flash of the first-run screen.
+        if let saved = settings.serverURL(), (try? ServerOrigin(saved)) != nil { phase = .connecting }
     }
 
     /// Requires a live native session; registration is triggered only after Settings opt-in.
@@ -229,6 +236,8 @@ public final class AppModel {
         guard let env = environment else { return }
         generation += 1
         closeSession()
+        drafts.removeAll()
+        DraftAttachmentFiles.clear() // files of drafts that were opened for review
         let result = await env.auth.signOut()
         phase = .signedOut(notice: PlainLanguage.signOut(result))
     }
@@ -250,6 +259,8 @@ public final class AppModel {
         diagnostics?.note("signed out: the server no longer accepts this device's sign-in", isFailure: true)
         generation += 1
         closeSession()
+        // A sign-in that was revoked leaves none of the owner's words on the device.
+        drafts.removeAll()
         phase = .signedOut(notice: "Your sign-in is no longer valid on this server. Sign in again.")
     }
 
@@ -261,7 +272,8 @@ public final class AppModel {
 
     private func enterSession(_ env: ServerEnvironment) {
         closeSession()
-        let session = SessionModel(service: env.service, confirmation: confirmation, sleep: sleep) { [weak self] in
+        drafts.bind(to: origin?.value ?? "")
+        let session = SessionModel(service: env.service, confirmation: confirmation, sleep: sleep, drafts: drafts) { [weak self] in
             self?.handleSignedOut()
         }
         self.session = session
@@ -269,15 +281,21 @@ public final class AppModel {
         session.start()
     }
 
+    /// The app is leaving the front (or quitting): write what was typed a moment ago.
+    public func saveDrafts() { drafts.flush() }
+
     private func closeSession() {
         session?.stop()
         session = nil
+        // Pictures loaded for this account are not kept for the next one.
+        MediaCache.shared.removeAll()
     }
 
     private func tearDown() {
         generation += 1
         environmentID += 1
         closeSession()
+        drafts.removeAll()
         environment = nil
     }
 }

@@ -142,14 +142,15 @@ public final class ThreadListModel {
     }
 
     /// Start a new thread from a typed request. Returns nil when it could not be confirmed.
-    public func create(prompt: String, source: String = "text", taskNoteID: String? = nil, title: String? = nil) async -> CreatedThread? {
+    public func create(prompt: String, source: String = "text", taskNoteID: String? = nil, title: String? = nil, spoken: Bool = false, attachmentIDs: [String] = [], model: ModelChoice? = nil) async -> CreatedThread? {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ["text", "voice"].contains(source), !text.isEmpty, !isCreating else { return nil }
+        // A first message may be pictures alone.
+        guard ["text", "voice"].contains(source), !text.isEmpty || !attachmentIDs.isEmpty, !isCreating else { return nil }
         isCreating = true
         createError = nil
         defer { isCreating = false }
         do {
-            let created = try await service.createThread(NewThread(prompt: text, title: title, taskNoteId: taskNoteID, noteIds: taskNoteID.map { [$0] }, source: source))
+            let created = try await service.createThread(NewThread(prompt: text, title: title, taskNoteId: taskNoteID, noteIds: taskNoteID.map { [$0] }, source: source, spoken: spoken ? true : nil, attachmentIds: attachmentIDs.isEmpty ? nil : attachmentIDs, startOn: model))
             threads.removeAll { $0.id == created.thread.id }
             threads.insert(created.thread, at: 0)
             if phase != .loaded { phase = .loaded }

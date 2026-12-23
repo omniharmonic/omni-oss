@@ -23,7 +23,7 @@ extension OmniUITestCase {
             try await backend.stopTurn(in: waiting)
 
             let drafts = [
-                ("email", "Email Kevin about the buoy spec"), ("email-reply", "Reply to Dana"), ("message", "Message the hardware room"),
+                ("email", "Email Kevin about the pump spec"), ("email-reply", "Reply to Dana"), ("message", "Message the hardware room"),
                 ("calendar-invite", "Invite for the spec review"), ("tweet", "Post about the retreat"), ("wallet-proposal", "Pay the venue deposit"),
             ]
             for (kind, title) in drafts {

@@ -20,6 +20,15 @@ public struct ApprovalContent: Equatable, Sendable {
     public let body: String?
     /// The payload key ``body`` came from.
     public let bodyKey: String?
+    /// The files an email draft carries, in order: each is shown by name, type and size, and opens
+    /// from the server's copy. Empty when there are none, and when the payload's `attachments` is
+    /// not a well-formed list (it is then listed in ``fields`` as it is, like any unknown key).
+    public let attachments: [DraftAttachment]
+    /// Payload rows kept out of the card's first view and shown under "Show details": an
+    /// iMessage/SMS draft's chat id (it spells out the full number, which the header shows
+    /// masked) and its thread id; a Matrix room id once the server has named the room ("Sam on
+    /// WhatsApp" leads as To). Part of what is approved, so never dropped; empty otherwise.
+    public let details: [Field]
     /// Draft recipients who were not on the item it answers, as written (sorted). Their entries in
     /// ``fields`` read "<address> (New recipient)".
     public let newRecipients: [String]
@@ -40,25 +49,30 @@ public struct ApprovalContent: Equatable, Sendable {
         if kindLabel == Self.deviceSignInLabel {
             return fields.first(where: { $0.key == "label" }).map { "\(kindLabel): \($0.value)" } ?? kindLabel
         }
-        if let to = fields.first(where: { ["to", "expectTo", "attendees", "roomId"].contains($0.key) }) {
+        if let to = fields.first(where: { ["roomLabel", "newConversation.to", "to", "expectTo", "attendees", "roomId"].contains($0.key) }) {
             return "\(kindLabel) to \(to.value)"
         }
         return kindLabel
     }
 
     public init(_ approval: Approval) {
-        self.init(kind: approval.kind, payload: approval.payload, newRecipients: approval.newRecipients)
+        self.init(kind: approval.kind, payload: approval.payload, newRecipients: approval.newRecipients, roomLabel: approval.roomLabel)
     }
 
     /// The payload keys that hold people a draft goes to.
     static let recipientKeys: Set<String> = ["to", "cc", "expectTo", "attendees"]
 
-    public init(kind: ApprovalKind, payload: JSONValue, newRecipients: Set<String> = []) {
+    /// `roomLabel`: the server's readable name for a message draft's room ("Sam on WhatsApp").
+    /// It leads as "To"; the room id it stands for is still listed below it.
+    public init(kind: ApprovalKind, payload: JSONValue, newRecipients: Set<String> = [], roomLabel: RoomLabel? = nil) {
         let spec = Self.spec(for: kind)
         kindLabel = spec.label
         let object = payload.objectValue ?? [:]
         var fields: [Field] = []
         var seen = Set<String>()
+        if kind == .message, let label = roomLabel?.label.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            fields.append(Field(key: "roomLabel", label: "To", value: label))
+        }
         if kind == .deviceSignIn, let code = object["matchCode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
             // Shown on its own, at the top (not as one more row), and not repeated below.
             matchCode = code
@@ -66,8 +80,37 @@ public struct ApprovalContent: Equatable, Sendable {
         } else {
             matchCode = nil
         }
+        var details: [Field] = []
+        if kind == .message, let n = object["newConversation"]?.objectValue, let handle = n["handle"]?.stringValue, !handle.isEmpty {
+            // A draft that STARTS a conversation: he approves the exact address, so it is shown in
+            // full, with the name the server knows for it (never the agent's) and the service.
+            seen.insert("newConversation")
+            let name = n["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            fields.append(Field(key: "newConversation.to", label: "To", value: name.isEmpty ? "\(handle) (\(CardText.unknownAddress))" : "\(name) at \(handle)"))
+            fields.append(Field(key: "newConversation.handle", label: handle.contains("@") ? "Address" : "Number", value: handle))
+            let network = n["network"]?.stringValue ?? ""
+            fields.append(Field(key: "newConversation.network", label: "Service", value: network == "sms" ? "SMS" : network == "imessage" ? "iMessage" : network))
+            fields.append(Field(key: "newConversation.kind", label: "Conversation", value: CardText.newConversation))
+            // Any key of it this build does not know is still shown.
+            for key in n.keys.sorted() where !["handle", "name", "network"].contains(key) {
+                fields.append(Field(key: "newConversation.\(key)", label: key, value: Self.text(n[key] ?? .null)))
+            }
+        }
+        // An iMessage/SMS reply draft (bound to a Comms thread, its room a chat id, not a Matrix room):
+        // the raw ids go under "Show details".
+        let roomID = object["roomId"]?.stringValue
+        let hidesIds = kind == .message && object["commsThreadId"]?.stringValue?.isEmpty == false
+            && roomID.map { !$0.hasPrefix("!") } == true
+        // Any other message draft whose room the server named: the "To" row says who, so the raw
+        // Matrix room id (or chat id) is one tap away too.
+        let named = kind == .message && fields.contains(where: { $0.key == "roomLabel" })
         for (key, label) in spec.fields {
             seen.insert(key)
+            if hidesIds || named, key == "roomId", let value = object[key], !value.isNull {
+                let isMatrixRoom = roomID?.hasPrefix("!") == true
+                details.append(Field(key: key, label: isMatrixRoom ? "Room id" : "Chat id", value: Self.text(value)))
+                continue
+            }
             guard let value = object[key], !value.isNull else { continue }
             let text = Self.text(value)
             let marked = Self.recipientKeys.contains(key) && kind != .walletProposal && !newRecipients.isEmpty
@@ -82,10 +125,20 @@ public struct ApprovalContent: Equatable, Sendable {
             seen.insert(key)
             if let value = object[key], !value.isNull { body = Self.text(value) }
         }
+        // An email's files get their own rows (name, type, size, open). A list this build cannot
+        // read strictly stays an unknown key below: shown raw, never dropped.
+        if kind == .email || kind == .emailReply, let files = DraftAttachment.list(in: payload), !files.isEmpty {
+            attachments = files
+            seen.insert("attachments")
+        } else {
+            attachments = []
+        }
         // Whatever else the payload carries is shown too.
         for key in object.keys.sorted() where !seen.contains(key) {
-            fields.append(Field(key: key, label: key, value: Self.text(object[key] ?? .null)))
+            let field = Field(key: key, label: key, value: Self.text(object[key] ?? .null))
+            if hidesIds || named, key == "commsThreadId" { details.append(field) } else { fields.append(field) }
         }
+        self.details = details
         if payload.objectValue == nil {
             fields.append(Field(key: "payload", label: "Content", value: Self.text(payload)))
         }
@@ -199,6 +252,14 @@ public struct ApprovalDraft: Equatable, Sendable, Identifiable {
     }
 
     public var fields: [TextField]
+    /// The files still on the draft (an email's), in order.
+    public private(set) var attachments: [DraftAttachment]
+    /// Files the owner uploaded from this device to add to the draft (an email's only). The server
+    /// copies each into the draft when the edit is saved; they follow the files it already has.
+    public var added: [OmniUpload] = []
+    /// Can a file be added to this draft at all (it is an email or an email reply)?
+    public let takesAttachments: Bool
+    private let hadAttachments: Bool
     private let original: JSONValue
 
     public static func editableKeys(for kind: ApprovalKind) -> [(key: String, label: String, multiline: Bool)] {
@@ -221,14 +282,37 @@ public struct ApprovalDraft: Equatable, Sendable, Identifiable {
         guard !fields.isEmpty else { return nil }
         self.fields = fields
         self.original = approval.payload
+        self.attachments = approval.emailAttachments
+        self.hadAttachments = !approval.emailAttachments.isEmpty
+        // A list this build could not read strictly is left alone: nothing is added to it here.
+        self.takesAttachments = (approval.kind == .email || approval.kind == .emailReply) && DraftAttachment.list(in: approval.payload) != nil
+    }
+
+    /// What the draft can still take: five files and 18 MB for the whole email, less what it carries.
+    public var room: AttachmentTray.DraftRoom {
+        AttachmentTray.DraftRoom(count: max(0, OmniClient.draftAttachmentMaxCount - attachments.count),
+                                 bytes: max(0, OmniClient.draftAttachmentMaxBytes - attachments.reduce(0) { $0 + $1.size }))
     }
 
     /// The payload with the edited text put back; every other key untouched.
     public var payload: JSONValue {
         guard var object = original.objectValue else { return original }
         for field in fields { object[field.key] = .string(field.text) }
+        // Only a list this build read strictly is rewritten (shorter, or gone when the last file was removed).
+        // An added file is named by its upload id alone; the server reads everything else from the bytes.
+        let uploads: [JSONValue] = takesAttachments ? added.map { .object(["id": .string($0.id)]) } : []
+        if hadAttachments || !uploads.isEmpty {
+            let all = attachments.map(\.json) + uploads
+            object["attachments"] = all.isEmpty ? nil : .array(all)
+        }
         return .object(object)
     }
 
     public var hasChanges: Bool { payload != original }
+
+    /// Take a file off the draft. Saving then makes a new draft (a new digest) without it; a file
+    /// cannot be added here.
+    public mutating func removeAttachment(_ id: String) {
+        attachments.removeAll { $0.id == id }
+    }
 }

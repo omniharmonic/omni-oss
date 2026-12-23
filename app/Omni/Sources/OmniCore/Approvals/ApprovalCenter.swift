@@ -93,6 +93,50 @@ public struct ApprovalCard: Equatable, Sendable, Identifiable {
 
     /// Send is offered only for a pending draft whose payload matches its digest.
     public func canOfferSend(now: Date = Date()) -> Bool { standing(now: now) == .pending && !isBusy }
+    /// "Replaces an earlier draft Omni withdrew: <what> (<why>)", for a draft proposed in place of others.
+    public var replacesLine: String? {
+        guard let list = approval.replaces?.filter({ !$0.id.isEmpty }), !list.isEmpty else { return nil }
+        let what = list.map { d -> String in
+            let name = d.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let why = d.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [name?.isEmpty == false ? "“\(name!)”" : nil, why?.isEmpty == false ? "(\(why!))" : nil].compactMap { $0 }.joined(separator: " ")
+        }.filter { !$0.isEmpty }.joined(separator: "; ")
+        let head = list.count == 1 ? "Replaces an earlier draft Omni withdrew" : "Replaces \(list.count) earlier drafts Omni withdrew"
+        return what.isEmpty ? head + "." : head + ": " + what
+    }
+    /// A Comms reply draft (an iMessage, an SMS, a chat reply drafted from Comms).
+    public var commsDraft: CommsDraft? { CommsDraft(approval) }
+    /// A Comms reply draft this app may approve: the server sent its conversation (so the card shows
+    /// who, which service and the last messages), and it carries no picture (only Comms shows one
+    /// before Approve). Otherwise it is reviewed in Comms.
+    public var commsDraftApprovableHere: Bool {
+        guard let d = commsDraft else { return false }
+        return !d.hasMedia && approval.conversation != nil
+    }
+    /// A draft that STARTS an iMessage/SMS conversation: the address it goes to, in full.
+    public var newConversationHandle: String? {
+        guard approval.kind == .message, let h = approval.payload["newConversation"]?.objectValue?["handle"]?.stringValue, !h.isEmpty else { return nil }
+        return h
+    }
+    /// `comms://thread/<id>/draft/<approval id>` for a draft bound to a Comms conversation, and
+    /// for a message draft proposed with only its room id (a Matrix-bridged WhatsApp, Telegram or
+    /// Signal chat) whose room the server's Comms knows (`roomLabel.commsThreadId`, display only).
+    /// Comms opens that conversation with this draft shown and in front (build 24+; build 22–23
+    /// accepts only the bare `comms://thread/<id>`, used when the approval id is not one Comms
+    /// would accept). The link only opens: it carries no text, and nothing is sent or decided by
+    /// following it. Nil for any other draft and for a thread id Comms would not accept.
+    public var commsThreadLink: URL? {
+        let threadID = commsDraft?.threadID ?? (approval.kind == .message ? approval.roomLabel?.commsThreadId : nil)
+        guard let id = threadID, id.hasPrefix("th_"), id.utf8.count > 3, id.utf8.count <= 200,
+              id.utf8.allSatisfy({ c in (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2E || c == 0x3A || c == 0x2D })
+        else { return nil }
+        let draft = approval.id
+        // Comms' approval id check (CommsLink.isApprovalID): `apr_` and 1–96 of `A–Z a–z 0–9 _ -`.
+        guard draft.hasPrefix("apr_"), draft.utf8.count > 4, draft.utf8.count <= 100,
+              draft.utf8.allSatisfy({ c in (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D })
+        else { return URL(string: "comms://thread/\(id)") }
+        return URL(string: "comms://thread/\(id)/draft/\(draft)")
+    }
     public func canOfferCancel(now: Date = Date()) -> Bool { standing(now: now) == .pending && !isBusy }
     public func canOfferEdit(now: Date = Date()) -> Bool { standing(now: now) == .pending && !isBusy && !isDeviceSignIn && ApprovalDraft(approval) != nil }
     /// Revise asks the agent for a new draft — meaningless for a paused command or a sign-in.
@@ -149,6 +193,10 @@ public struct ApprovalCard: Equatable, Sendable, Identifiable {
             case .revised: return "Replaced by a newer version."
             case .other(let status): return "Status: \(status)."
             }
+        }
+        // The agent took this draft back itself when it proposed a better one (never the owner's decision).
+        if approval.status == .cancelled, approval.decidedVia == "agent-superseded" {
+            return "Omni withdrew this draft and replaced it with a newer one. Nothing was sent."
         }
         switch standing(now: now) {
         case .pending: return nil
@@ -243,6 +291,8 @@ public final class ApprovalCenter {
                     if approval.status != .pending {
                         card.retry = nil
                         keptKeys[approval.id] = nil
+                        // The server now knows what happened: the "isn't clear" warning is stale.
+                        if card.notice?.text == Self.unclearOutcome { card.notice = nil }
                     }
                     cards[approval.id] = card
                 }
@@ -363,7 +413,10 @@ public final class ApprovalCenter {
         defer { cards[id]?.activity = .idle }
 
         if decision == .send {
-            let reason = card.isDeviceSignIn ? "approve this device sign-in" : "send this \(card.content.kindLabel.lowercased())"
+            let reason = card.isDeviceSignIn ? "approve this device sign-in"
+                : card.newConversationHandle != nil ? "start a conversation with \(card.newConversationHandle!) and send this message as you"
+                : card.commsDraft != nil ? "send this \(card.approval.conversation?.serviceName ?? "message") as you"
+                : "send this \(card.content.kindLabel.lowercased())"
             guard await confirmation.confirm(reason: reason) else {
                 cards[id]?.notice = .init(tone: .info, text: card.isDeviceSignIn ? "Not approved — it wasn't confirmed on this device." : "Not sent — it wasn't confirmed on this device.")
                 return
@@ -410,11 +463,24 @@ public final class ApprovalCenter {
                 cards[id]?.retry = decision
                 cards[id]?.notice = .init(tone: .failure, text: "Can't reach the server. Nothing was sent.")
             } else {
-                // 5xx, a timeout, a lost answer: the decision may have been carried out.
+                // 5xx, a timeout, a lost answer: the decision may have been carried out. Ask the
+                // server once what became of it (an email can take seconds to send; the answer is
+                // lost if the app leaves the foreground meanwhile). Settled there: show that.
+                if let fresh = try? await service.approval(id), Self.settled(fresh.status) {
+                    ingest([fresh])
+                    return
+                }
                 cards[id]?.retry = decision
-                cards[id]?.notice = .init(tone: .warning, text: "It isn't clear whether this went through. Try again — the server will not act on it twice.")
+                cards[id]?.notice = .init(tone: .warning, text: Self.unclearOutcome)
             }
         }
+    }
+
+    static let unclearOutcome = "It isn't clear whether this went through. Try again — the server will not act on it twice."
+
+    /// The decision was carried out to an end (not still pending, not mid-send): nothing to retry.
+    private static func settled(_ status: ApprovalStatus) -> Bool {
+        status != .pending && status != .approved
     }
 
     /// A refusal that settles the question (4xx): the key has no further use.
@@ -422,6 +488,39 @@ public final class ApprovalCenter {
         switch error {
         case .conflict, .rejected, .forbidden, .invalidRequest: return true
         default: return false
+        }
+    }
+
+    // MARK: A draft's files
+
+    /// The tray an email draft's edit sheet adds files with: the conversation composer's own
+    /// (same pickers, same upload calls), counted against the draft's limits once the sheet sets
+    /// ``AttachmentTray/draftRoom``.
+    public func makeDraftTray() -> AttachmentTray {
+        let sink = sink
+        return AttachmentTray(service: service) { sink.describe($0) }
+    }
+
+    /// One file of an email draft, saved to a private temporary folder so it can be opened in the
+    /// system viewer. The bytes are the server's copy, already checked against the sha256 that the
+    /// draft's digest covers (`OmniClient.approvalAttachment`): what opens is what would be sent.
+    /// Returns nil (and says why on the card) when it cannot be loaded.
+    public func attachmentFile(_ id: String, attachment: DraftAttachment) async -> URL? {
+        guard let card = cards[id], card.approval.emailAttachments.contains(attachment) else { return nil }
+        do {
+            let data = try await service.approvalAttachment(approval: card.approval, attachment: attachment)
+            return try DraftAttachmentFiles.save(data, for: attachment)
+        } catch {
+            let text: String
+            if case OmniError.localDigestMismatch = error {
+                text = "That file is not the one this draft names. It was not opened. Don't approve this draft."
+            } else if let prism = error as? PrismError, prism.serverCode == "target_changed" {
+                text = "That file changed or is gone since this draft was made. Discard the draft and ask for a new one."
+            } else {
+                text = sink.describe(error) ?? "The file couldn't be opened."
+            }
+            cards[id]?.notice = .init(tone: .failure, text: text)
+            return nil
         }
     }
 

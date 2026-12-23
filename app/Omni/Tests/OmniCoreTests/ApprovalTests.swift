@@ -289,6 +289,49 @@ final class ApprovalCenterTests: XCTestCase {
         XCTAssertNil(center.keptKey(for: "apr1"))
     }
 
+    func testAnUnclearSendTheServerCarriedOutIsReadOnceAndShowsSent() async {
+        // The answer was lost (the phone left the app, the network dropped) but the email went out.
+        service.decisions(.failure(Fixture.unknownOutcome))
+        service.approvalReads(.success(Fixture.approval("apr1", status: "sent", result: ["executor": "proton-send", "messageId": "<m@x>"])))
+        let center = make()
+        center.ingest([Fixture.approval("apr1")])
+        await center.send("apr1")
+        let card = center.card(for: "apr1")!
+        XCTAssertEqual(service.approvalReadIDs, ["apr1"], "one read of what the server did")
+        XCTAssertEqual(card.standing(), .sent)
+        XCTAssertNil(card.notice)
+        XCTAssertNil(card.retry)
+        XCTAssertNil(center.keptKey(for: "apr1"))
+        XCTAssertFalse(center.pending.contains { $0.id == "apr1" })
+    }
+
+    func testAnUnclearSendStillInFlightOnTheServerStaysUnclear() async {
+        // Claimed but not finished yet: nothing is settled, Try again (same key) stays offered.
+        service.decisions(.failure(Fixture.unknownOutcome))
+        service.approvalReads(.success(Fixture.approval("apr1", status: "approved")))
+        let center = make()
+        center.ingest([Fixture.approval("apr1")])
+        await center.send("apr1")
+        let card = center.card(for: "apr1")!
+        XCTAssertEqual(card.retry, .send)
+        XCTAssertEqual(card.notice?.text, "It isn't clear whether this went through. Try again — the server will not act on it twice.")
+        XCTAssertNotNil(center.keptKey(for: "apr1"))
+    }
+
+    func testALaterUpdateThatTheDraftWasSentClearsTheUnclearNotice() async {
+        // The read after the lost answer failed too; the live update arrives later.
+        service.decisions(.failure(Fixture.unknownOutcome))
+        let center = make()
+        center.ingest([Fixture.approval("apr1")])
+        await center.send("apr1")
+        XCTAssertEqual(center.card(for: "apr1")?.retry, .send)
+        center.ingest([Fixture.approval("apr1", status: "sent")])
+        let card = center.card(for: "apr1")!
+        XCTAssertEqual(card.standing(), .sent)
+        XCTAssertNil(card.notice)
+        XCTAssertNil(card.retry)
+    }
+
     func testAKeptKeyIsNotReusedForADifferentDecision() async {
         service.decisions(.failure(Fixture.unknownOutcome), .success(decided("apr1", "cancelled")))
         let center = make()
@@ -428,5 +471,36 @@ final class ApprovalCenterTests: XCTestCase {
         let center = make()
         await center.refresh()
         XCTAssertEqual(center.phase.failure, "This account isn't allowed to use Omni on this server. Omni is for the server's owner.")
+    }
+}
+
+/// A message draft names its room ("Book Club on WhatsApp") when the server knows it;
+/// the room id stays on the card, under "Show details", because what is shown must be what would be sent.
+final class ApprovalRoomLabelContentTests: XCTestCase {
+    static let room = "!roomBookClubTest002:localhost"
+
+    func message(label: [String: Any]?) -> Approval {
+        var json = Fixture.approvalJSON("m1", kind: "message", payload: ["roomId": Self.room, "body": "See you at 7"], status: "pending", digest: nil, executorEnabled: true, threadId: "t1", expiresAt: "2099-01-01T00:00:00.000Z", result: nil)
+        if let label { json["roomLabel"] = label }
+        return Fixture.decode(json)
+    }
+
+    func testTheLabelLeadsAndTheRoomIdIsUnderShowDetails() {
+        let c = ApprovalContent(message(label: ["title": "Book Club", "platform": "whatsapp", "label": "Book Club on WhatsApp"]))
+        XCTAssertEqual(c.headline, "Message to Book Club on WhatsApp")
+        XCTAssertEqual(c.fields.map(\.key), ["roomLabel"])
+        XCTAssertEqual(c.fields.first?.label, "To")
+        XCTAssertEqual(c.fields.first?.value, "Book Club on WhatsApp")
+        XCTAssertEqual(c.details.map(\.key), ["roomId"])
+        XCTAssertEqual(c.details.first?.label, "Room id")
+        XCTAssertEqual(c.details.first?.value, Self.room, "nothing of what is approved is dropped")
+        XCTAssertEqual(c.body, "See you at 7")
+    }
+
+    func testWithoutALabelItReadsAsBefore() {
+        let c = ApprovalContent(message(label: nil))
+        XCTAssertEqual(c.headline, "Message to \(Self.room)")
+        XCTAssertEqual(c.fields.map(\.key), ["roomId"], "an unnamed room keeps its id on the first view: it is all that says where it goes")
+        XCTAssertTrue(c.details.isEmpty)
     }
 }

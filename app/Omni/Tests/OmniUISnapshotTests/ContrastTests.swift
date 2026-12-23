@@ -17,8 +17,10 @@ final class ContrastTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(Palette.contrast(colour.dark, rgb), 4.5, "\(name) text on \(background)")
             }
         }
-        // White text on the accent (the Send button).
-        XCTAssertGreaterThanOrEqual(Palette.contrast(white, Palette.accent.light), 4.5)
+        // White text on a filled button (Send), and the button against the page behind it.
+        XCTAssertGreaterThanOrEqual(Palette.contrast(white, Palette.accentFill.light), 4.5)
+        XCTAssertGreaterThanOrEqual(Palette.contrast(white, Palette.accentFill.dark), 4.5)
+        XCTAssertGreaterThanOrEqual(Palette.contrast(black, Palette.accentFill.dark), 3)
         // The system colours these replaced, for the record: none reaches 4.5 on white.
         XCTAssertLessThan(Palette.contrast((1.0, 0.584, 0.0), white), 4.5, "system orange")
         XCTAssertLessThan(Palette.contrast((0.0, 0.478, 1.0), white), 4.5, "system blue")

@@ -5,17 +5,25 @@ import Foundation
 /// emphasis can span deltas. Tool events must never be passed as assistant prose.
 public enum SpeechText {
     public static func narration(from markdown: String) -> String {
+        narration(from: markdown, continuingLine: false)
+    }
+    /// `continuingLine` marks text that begins in the middle of a source line
+    /// (a later sentence of a streamed line). Its first line then gets only the
+    /// inline rules: a leading `|`, `#`, `<`, `-` or fence there is prose, not
+    /// Markdown structure.
+    static func narration(from markdown: String, continuingLine: Bool) -> String {
         var lines: [String] = []
         var fence: Character?
         var fenceLength = 0
         var hiddenBlock: String?
-        for raw in markdown.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
+        for (index, raw) in markdown.components(separatedBy: .newlines).enumerated() {
+            let midLine = continuingLine && index == 0
+            var line = raw.trimmingCharacters(in: .whitespaces)
             if let hidden = hiddenBlock {
                 if line.contains("</" + hidden + ">") { hiddenBlock = nil }
                 continue
             }
-            if let marker = line.first, marker == "`" || marker == "~" {
+            if !midLine, let marker = line.first, marker == "`" || marker == "~" {
                 let count = line.prefix(while: { $0 == marker }).count
                 if count >= 3 {
                     if fence == nil { fence = marker; fenceLength = count }
@@ -28,19 +36,27 @@ public enum SpeechText {
                 if !line.contains("</" + tag + ">") { hiddenBlock = tag }
             }
             if hiddenBlock != nil || ["tool", "tool_result", "script", "style"].contains(where: { line.hasPrefix("<" + $0 + ">") }) { continue }
-            if line.hasPrefix("<!--") || line.hasPrefix("<") || line.hasPrefix("|") { continue }
-            if matches(line, #"^\[[^\]]+\]:\s*\S+"#) || matches(line, #"^([-*_]\s*){3,}$"#) { continue }
+            if !midLine, line.hasPrefix("<") || line.hasPrefix("|") { continue }
+            if !midLine, matches(line, #"^\[[^\]]+\]:\s*\S+"#) || matches(line, #"^([-*_]\s*){3,}$"#) { continue }
+            // Orpheus-style stage directions (<laugh>, <sigh>) are never spoken,
+            // and stray closing tags go with them. Whole HTML lines were skipped above.
+            line = replacing(line, #"</?[A-Za-z_]+>"#, "")
             // Hermes media directives/cache paths describe attachment delivery,
             // not another spoken answer. Preserve the original in chat.
             let audioPath = #"(?i)(?:file://)?(?:/|~/?|[A-Z]:\\)[^\s`<>\[\]()\"']+\.(?:mp3|wav|m4a|aac|ogg|opus|caf)(?:\?[^\s]*)?"#
             if matches(line, #"(?i)^\s*(?:[-*]\s*)?(?:MEDIA:|(?:saved\s+)?(?:audio|voice|speech|tts)(?:[ _-]?(?:file|path|cache|attachment))?\s*[:=])"#), matches(line, audioPath) { continue }
             if matches(line, #"(?i)^\s*\{.*\"audio_(?:path|file|url)\"\s*:"#), matches(line, audioPath) { continue }
             var text = replacing(line, #"!\[[^\]]*\]\([^)]*\)"#, "")
+            // Attachment links (images are already gone) are delivered as media,
+            // not read out as their title.
+            text = replacing(text, #"\[[^\]]*\]\(/api/attachments/[^)]*\)"#, "")
             text = replacing(text, #"(?i)\[[^\]]*\]\((?:file://)?(?:/|~)[^)]*\.(?:mp3|wav|m4a|aac|ogg|opus|caf)\)"#, "")
             text = replacing(text, #"\[([^\]]+)\]\([^)]*\)"#, "$1")
             text = replacing(text, #"\[([^\]]+)\]\[[^\]]*\]"#, "$1")
-            text = replacing(text, #"^\s*(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)"#, "")
-            text = replacing(text, #"^\[[ xX]\]\s*"#, "")
+            if !midLine {
+                text = replacing(text, #"^\s*(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)"#, "")
+                text = replacing(text, #"^\[[ xX]\]\s*"#, "")
+            }
             text = replacing(text, #"(`+|\*\*|__|~~)"#, "")
             text = replacing(text, #"(?<!\w)[*_]([^*_]+)[*_](?!\w)"#, "$1")
             text = replacing(text, #"\\([\\`*_{}\[\]()#+.!>-])"#, "$1")

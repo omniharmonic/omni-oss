@@ -11,6 +11,10 @@ public enum CardText {
     public static let sourceChanged = "Something new arrived since this draft — review before sending."
     /// A draft recipient who was not on the original item (the approval view's label).
     public static let newRecipient = "New recipient"
+    /// A new-conversation draft whose address is in no person note and not in Contacts.
+    public static let unknownAddress = "not in your people notes or Contacts"
+    /// A draft that starts a conversation instead of answering in one.
+    public static let newConversation = "New: you have no conversation with this address yet"
 
     /// What happened to the card's last draft, when it is back in Decide because of it. Nil otherwise.
     public static func lastDraftLine(_ card: OmniCard) -> String? {

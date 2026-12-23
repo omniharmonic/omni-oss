@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import OmniClient
 import OmniCore
 @testable import OmniUI
 import SwiftUI
@@ -45,6 +46,34 @@ import XCTest
                 }
             }
             XCTAssertGreaterThan(colors.count, 20, "Settings snapshot must contain rendered content")
+        }
+    }
+    /// A server with two engines: one up with two voices (one chosen), one that is not installed.
+    private actor EngineCatalog: HermesSpeechService {
+        func voiceProviders() async throws -> VoiceProviderCatalog {
+            VoiceProviderCatalog(providers: [
+                VoiceProvider(id: "omni-voice", name: "Orpheus", available: true, location: "studio", defaultVoiceID: "tara",
+                              voices: [RemoteSpeechVoice(id: "tara", name: "Tara"), RemoteSpeechVoice(id: "leo", name: "Leo")],
+                              maxCharacters: 300, maxAudioBytes: 1_048_576, contentType: "audio/mpeg", streams: true, packChars: 120, clauseChars: 60),
+                VoiceProvider(id: "kokoro-local", name: "Kokoro", available: false, reason: "not_installed", location: "server", defaultVoiceID: "af_heart",
+                              voices: [RemoteSpeechVoice(id: "af_heart", name: "Heart")], maxCharacters: 160, maxAudioBytes: 1_440_044, contentType: "audio/wav"),
+            ], omniVoice: OmniVoiceSetting(engineID: "omni-voice", voiceID: "leo", chosen: true,
+                                           chain: [.engine("omni-voice", voice: "leo"), .engine("kokoro-local", voice: "af_heart"), .apple]))
+        }
+        func synthesizeVoice(_ request: VoiceSynthesisRequest) async throws -> Data { throw CancellationError() }
+        func cancelVoiceSynthesis(sessionID: String, requestID: String) async throws {}
+    }
+    func testVoiceSettingsListsTheServersEnginesAndVoices() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        for (name, width, size) in [("voice-engines-phone", CGFloat(390), DynamicTypeSize.large), ("voice-engines-accessibility", CGFloat(390), DynamicTypeSize.accessibility3), ("voice-engines-mac", CGFloat(620), DynamicTypeSize.large)] {
+            let device = ConversationDevice()
+            device.configureReplySpeech(service: EngineCatalog())
+            await device.refreshReplyProviders()
+            XCTAssertEqual(device.replyProviders.count, 2)
+            XCTAssertEqual(device.voiceChain.map(\.engine.id), ["omni-voice"], "Kokoro is listed, greyed out, and not in the chain while it is off")
+            var walk = Walk(variant: .init(folder: name, size: CGSize(width: width, height: 1100), dark: false), root: MacSnapshotTests.outputRoot)
+            try await walk.draw("settings", settle: .milliseconds(700), ConversationVoiceSettings(device: device).dynamicTypeSize(size))
+            XCTAssertEqual(walk.count, 1)
         }
     }
     func testVoicePanelPhoneWidthAndWideLayouts() async throws {

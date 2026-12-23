@@ -9,6 +9,10 @@ struct ReturnSendingTextView: UIViewRepresentable {
     let label: String
     let canSend: Bool
     let onSend: () -> Void
+    /// A picture on the pasteboard goes here instead of into the text. Nil: pictures are not taken.
+    var onPasteImage: ((Data) -> Void)? = nil
+    /// Files on the pasteboard (copied in Finder) go here. Mac only; nil: files are not taken.
+    var onPasteFiles: (([URL]) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> ReturnTextView {
@@ -24,6 +28,7 @@ struct ReturnSendingTextView: UIViewRepresentable {
     }
     func updateUIView(_ view: ReturnTextView, context: Context) {
         context.coordinator.parent = self
+        view.onPasteImage = onPasteImage
         if view.text != text { view.text = text }
         view.accessibilityLabel = label
         view.accessibilityHint = "Return sends. Shift-Return starts a new line."
@@ -55,7 +60,17 @@ struct ReturnSendingTextView: UIViewRepresentable {
 final class ReturnTextView: UITextView {
     private(set) var insertingLineBreak = false
     private(set) var pasting = false
+    var onPasteImage: ((Data) -> Void)?
+    /// Paste is offered for a picture too (a plain text view only offers it for text).
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), onPasteImage != nil, UIPasteboard.general.hasImages { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
     override func paste(_ sender: Any?) {
+        if let onPasteImage, !UIPasteboard.general.hasStrings, let image = UIPasteboard.general.image, let data = image.jpegData(compressionQuality: 0.9) {
+            onPasteImage(data)
+            return
+        }
         pasting = true
         defer { pasting = false }
         super.paste(sender)
@@ -74,6 +89,7 @@ final class ReturnTextView: UITextView {
 #elseif os(macOS)
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct ReturnSendingTextView: NSViewRepresentable {
     @Binding var text: String
@@ -81,6 +97,10 @@ struct ReturnSendingTextView: NSViewRepresentable {
     let label: String
     let canSend: Bool
     let onSend: () -> Void
+    /// A picture on the pasteboard goes here instead of into the text. Nil: pictures are not taken.
+    var onPasteImage: ((Data) -> Void)? = nil
+    /// Files on the pasteboard (copied in Finder) go here. Mac only; nil: files are not taken.
+    var onPasteFiles: (([URL]) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
@@ -109,6 +129,8 @@ struct ReturnSendingTextView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let view = scroll.documentView as? NSTextView else { return }
+        (view as? ComposerNSTextView)?.onPasteImage = onPasteImage
+        (view as? ComposerNSTextView)?.onPasteFiles = onPasteFiles
         if view.string != text { view.string = text }
         view.setAccessibilityLabel(label)
         view.setAccessibilityHelp("Return sends. Shift-Return starts a new line.")
@@ -149,7 +171,42 @@ final class ComposerScrollView: NSScrollView {
 /// Focus acquisition happens before editing; synchronize it at the responder boundary.
 final class ComposerNSTextView: NSTextView {
     var focusChanged: ((Bool) -> Void)?
+    var onPasteImage: ((Data) -> Void)?
     private(set) var shiftReturn = false
+
+    var onPasteFiles: (([URL]) -> Void)?
+
+    /// Files copied in Finder (pictures or documents; the tray decides what it takes).
+    private func pastedFiles() -> [URL] {
+        guard onPasteFiles != nil else { return [] }
+        let found = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return Array((found ?? []).prefix(9))
+    }
+    /// Image data on the pasteboard (a screenshot, a picture copied in another app); nil when it holds text.
+    private func pastedPicture() -> Data? {
+        let board = NSPasteboard.general
+        guard onPasteImage != nil, board.availableType(from: [.string]) == nil else { return nil }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = board.data(forType: type) { return data }
+        }
+        return nil
+    }
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), !pastedFiles().isEmpty || pastedPicture() != nil { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+    override func paste(_ sender: Any?) {
+        let files = pastedFiles()
+        if !files.isEmpty, let onPasteFiles {
+            onPasteFiles(files)
+            return
+        }
+        if let picture = pastedPicture(), let onPasteImage {
+            onPasteImage(picture)
+            return
+        }
+        super.paste(sender)
+    }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { focusChanged?(true) }

@@ -154,11 +154,11 @@ struct Walk {
     }
 
     static let kinds: [(kind: String, title: String, payload: [String: Any], executor: [String: Any])] = [
-        ("email", "Email Kevin about the buoy spec", ["to": ["kevin@example.com"], "cc": ["dana@example.com"], "subject": "Buoy spec — two questions before Friday", "body": "Hi Kevin,\n\nTwo things before Friday's review:\n\n1. Is the mooring line rated for the winter swell, or do we need the heavier one?\n2. Can the housing take the larger battery without a new seal?\n\nIf it is easier to talk, I am free Thursday after two.\n\nThanks,\nAlex"], ["name": "proton-send", "available": true, "enabled": false]),
+        ("email", "Email Kevin about the pump spec", ["to": ["kevin@example.com"], "cc": ["dana@example.com"], "subject": "Pump spec — two questions before Friday", "body": "Hi Kevin,\n\nTwo things before Friday's review:\n\n1. Is the mooring line rated for the winter swell, or do we need the heavier one?\n2. Can the housing take the larger battery without a new seal?\n\nIf it is easier to talk, I am free Thursday after two.\n\nThanks,\nAlex"], ["name": "proton-send", "available": true, "enabled": false]),
         ("email-reply", "Reply to Dana", ["noteId": "01JEXAMPLE0000000000000001", "expectTo": ["dana@example.com"], "body": "Hi Dana,\n\nFriday at ten works. I will bring the quotes.\n\nAlex"], ["name": "proton-send", "available": true, "enabled": false]),
         ("message", "Message the hardware room", ["roomId": "!hardware:example.org", "body": "The review moved to Friday at 11. Bring the two quotes."], ["name": "matrix", "available": true, "enabled": false]),
-        ("calendar-invite", "Invite for the spec review", ["title": "Buoy spec review", "start": "2026-10-16T11:00:00-06:00", "end": "2026-10-16T12:00:00-06:00", "attendees": ["kevin@example.com", "dana@example.com"], "location": "Studio B", "description": "Go through the two mooring quotes and decide."], ["name": "calendar", "available": true, "enabled": false]),
-        ("tweet", "Post about the retreat", ["text": "Three days by the water, working out how a buoy should talk to a notebook. Notes soon."], ["name": "none", "available": false, "enabled": false]),
+        ("calendar-invite", "Invite for the spec review", ["title": "Pump spec review", "start": "2026-10-16T11:00:00-06:00", "end": "2026-10-16T12:00:00-06:00", "attendees": ["kevin@example.com", "dana@example.com"], "location": "Studio B", "description": "Go through the two mooring quotes and decide."], ["name": "calendar", "available": true, "enabled": false]),
+        ("tweet", "Post about the retreat", ["text": "Three days by the water, working out how a pump should talk to a notebook. Notes soon."], ["name": "none", "available": false, "enabled": false]),
         ("wallet-proposal", "Pay the venue deposit", ["to": "0x52908400098527886E0F7030069857D2E4169EE7", "amount": "250", "token": "USDC", "chain": "base", "purpose": "Deposit for the retreat venue, as agreed on the call."], ["name": "none", "available": false, "enabled": false]),
     ]
 
@@ -179,7 +179,7 @@ struct Walk {
         service.addThread("waiting", "Compare the two quotes", state: "waiting", preview: "Stopped.", waitingOn: "Kevin's answer", messages: [("user", "Compare the two mooring quotes."), ("assistant", "I have the first quote. The second has not arrived yet — I will pick this up when Kevin replies.")])
         service.addThread("scheduled", "Check the forecast on Friday", state: "scheduled", preview: "I will check on Friday morning.", messages: [("user", "Check the marine forecast on Friday morning and tell me if the crossing is on."), ("assistant", "I will check on Friday morning and tell you.")])
         service.addThread("unread", "Find the grant deadline", state: "done", preview: "One more thing: the portal closes at 5 pm Eastern.", unread: 1, messages: [("user", "Find the grant deadline."), ("assistant", "The deadline is **November 3**."), ("assistant", "One more thing: the portal closes at 5 pm Eastern, not midnight.")], tools: ["prism_search"])
-        service.addThread("done", "Update the task for Dana", state: "done", preview: "Done — the task is due Friday.", messages: [("user", "Mark the call with Dana as due Friday."), ("assistant", "Done — the task is due Friday.")], tools: ["prism_update_note"], cards: [["kind": "record", "noteId": "note1", "op": "updated", "type": "task", "title": "Call Dana about the buoy spec", "path": "tasks/call-dana", "summary": "properties status, due", "updatedAt": "2026-10-09T15:00:06.000Z", "links": ["prism": "https://prism.example.com/page/note1"], "private": false]])
+        service.addThread("done", "Update the task for Dana", state: "done", preview: "Done — the task is due Friday.", messages: [("user", "Mark the call with Dana as due Friday."), ("assistant", "Done — the task is due Friday.")], tools: ["prism_update_note"], cards: [["kind": "record", "noteId": "note1", "op": "updated", "type": "task", "title": "Call Dana about the pump spec", "path": "tasks/call-dana", "summary": "properties status, due", "updatedAt": "2026-10-09T15:00:06.000Z", "links": ["prism": "https://prism.example.com/page/note1"], "private": false]])
         service.addThread("markdown", "Compare mooring suppliers", state: "done", preview: "Harbour Rope & Chain is the safest choice.", messages: [("user", "Compare the **three** mooring suppliers — the list is in [the spec](https://example.com/spec)."), ("assistant", UITestLaunch.markdownSample)])
         service.addThread("gone", "Plan the retreat agenda", state: "done", gone: true)
         service.addJob("0a1b2c3d4e5f", "Morning brief", schedule: "0 7 * * *", enabled: true, lastStatus: "ok")
@@ -342,10 +342,23 @@ struct Walk {
         await settings.start()
         settings.diagnostics?.note("sign-in: finished, the device is signed in")
         settings.diagnostics?.note("server check: no answer (timed out)", isFailure: true)
-        try await draw("settings", size: CGSize(width: 620, height: 680), SettingsView(app: settings))
+        // As the Settings scene hosts it: inside its navigation stack (without one, Default Model is greyed out).
+        try await draw("settings", size: CGSize(width: 620, height: 680), SettingsWindow(app: settings))
+        if let session = settings.session {
+            try await draw("settings-default-model", size: CGSize(width: 620, height: 680), NavigationStack { DefaultModelView(model: session.defaultModel).modifier(SettingsPage()) })
+        }
         let signedOut = model(signedIn: false)
         await signedOut.start()
         try await draw("signed-out", RootView(app: signedOut, connectsNativeNotifications: false))
+
+        // Between screens: the server is slow, and a list is on its way.
+        try await draw("connecting", settle: .milliseconds(1400), ConnectingView(app: signedOut))
+        try await draw("loading-rows", size: CGSize(width: 480, height: 320), List {
+            Section("Threads") { PlaceholderRows(label: "Loading threads", count: 3, symbols: true).padding(.vertical, 6) }
+        })
+        if let session = settings.session {
+            try await draw("job-editor", size: CGSize(width: 480, height: 480), JobEditor(model: session.jobs, job: nil))
+        }
     }
 }
 #endif

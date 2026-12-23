@@ -73,11 +73,11 @@ final class VoiceInterruptionPolicyTests: XCTestCase {
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
             let preferences = VoiceTurnPreferences(defaults: defaults)
-            XCTAssertEqual(preferences.interruptionResponsiveness, .quick)
-            preferences.interruptionResponsiveness = .sustained
-            XCTAssertEqual(VoiceTurnPreferences(defaults: defaults).interruptionResponsiveness, .sustained)
+            XCTAssertEqual(preferences.interruptionResponsiveness, .sustained, "unset: the steadier choice, since talking over Omni is on by default")
+            preferences.interruptionResponsiveness = .quick
+            XCTAssertEqual(VoiceTurnPreferences(defaults: defaults).interruptionResponsiveness, .quick, "an explicit Quick is kept")
             defaults.set("unknown", forKey: "omni.voice.interruptionResponsiveness")
-            XCTAssertEqual(VoiceTurnPreferences(defaults: defaults).interruptionResponsiveness, .quick)
+            XCTAssertEqual(VoiceTurnPreferences(defaults: defaults).interruptionResponsiveness, .sustained)
         }
     }
 }

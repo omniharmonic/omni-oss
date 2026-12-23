@@ -2,7 +2,8 @@ import OmniCore
 import SwiftUI
 
 /// Markdown drawn as blocks: headings, paragraphs, bullet and numbered lists (nested), quotes,
-/// fenced code, rules and tables, each with its inline styling and links. The parsing is
+/// fenced code, rules and tables, each with its inline styling and links; vault pictures and
+/// videos (`MediaView`). The parsing is
 /// `MarkdownBlocks` (OmniCore, Foundation's parser); this only lays the blocks out.
 ///
 /// Every block is its own `Text`, so text selection works as it does for any `Text`: on the
@@ -77,16 +78,22 @@ private struct MarkdownBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
         case .code:
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(String(block.text.characters))
-                    .font(.system(.callout, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: true)
-                    .padding(10)
+            HStack(alignment: .top, spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(String(block.text.characters))
+                        .font(.system(.callout, design: .monospaced))
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(10)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                CopyButton(label: "Copy code") { String(block.text.characters) }.padding(.top, 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Metrics.cornerSmall))
         case .rule:
             Divider().padding(.vertical, 4)
+        case .media(let attachmentID, let alt, let kind):
+            // Blocks are keyed by position: a new id at the same place is a new view (fresh loader).
+            MediaView(attachmentID: attachmentID, alt: alt, kind: kind).id(attachmentID)
         case .table:
             ScrollView(.horizontal, showsIndicators: false) {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {

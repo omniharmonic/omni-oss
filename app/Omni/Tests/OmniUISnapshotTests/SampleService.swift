@@ -132,6 +132,15 @@ class SampleService: OmniService, @unchecked Sendable {
         return Self.decode(detail)
     }
 
+    /// A conversation's model chip: the default, one more to choose, one the agent cannot reach.
+    func models() async throws -> ModelMenu {
+        ModelMenu(enabled: true, models: [
+            ModelMenuEntry(provider: "openai-codex", providerName: "OpenAI Codex", model: "gpt-5.6-sol", available: true, isHermesDefault: true),
+            ModelMenuEntry(provider: "anthropic", providerName: "Anthropic", model: "claude-opus-5-5", available: true, isHermesDefault: false),
+            ModelMenuEntry(provider: "lmstudio", providerName: "LM Studio", model: "qwen3-14b", available: false, isHermesDefault: false, reason: "provider_not_signed_in"),
+        ], hermesDefault: ModelChoice(provider: "openai-codex", model: "gpt-5.6-sol"))
+    }
+
     func updateThread(_ id: String, _ patch: ThreadPatch) async throws -> OmniThread {
         let row = lock.withLock { () -> [String: Any]? in
             guard let index = threadRows.firstIndex(where: { $0["id"] as? String == id }) else { return nil }
@@ -142,7 +151,7 @@ class SampleService: OmniService, @unchecked Sendable {
         return Self.decode(row)
     }
 
-    func startTurn(threadID: String, text: String, idempotencyKey: IdempotencyKey) async throws -> TurnStart { .started(turnId: "turn-\(threadID)") }
+    func startTurn(threadID: String, text: String, spoken: Bool, idempotencyKey: IdempotencyKey) async throws -> TurnStart { .started(turnId: "turn-\(threadID)") }
     func cancelTurn(_ turnID: String) async throws -> TurnCancellation { throw PrismError.invalidRequest("sample") }
 
     /// A running turn's events, then silence: the turn stays mid-flight for the picture.
@@ -217,11 +226,11 @@ class SampleService: OmniService, @unchecked Sendable {
             "date": date,
             "agenda": [
                 ["noteId": "a1", "title": "Stand-up", "start": "\(date)T09:30:00-06:00", "end": "\(date)T09:45:00-06:00"],
-                ["noteId": "a2", "title": "Buoy spec review with Kevin and the hardware group", "start": "\(date)T11:00:00-06:00", "end": "\(date)T12:00:00-06:00", "location": "Studio B, second floor — or the video link in the invite"],
+                ["noteId": "a2", "title": "Pump spec review with Kevin and the hardware group", "start": "\(date)T11:00:00-06:00", "end": "\(date)T12:00:00-06:00", "location": "Studio B, second floor — or the video link in the invite"],
                 ["noteId": "a3", "title": "Walk", "location": "Chautauqua"],
             ],
             "tasks": [
-                ["noteId": "t1", "title": "Call Dana about the buoy spec", "status": "open", "due": date],
+                ["noteId": "t1", "title": "Call Dana about the pump spec", "status": "open", "due": date],
                 ["noteId": "t2", "title": "Send the retreat agenda to the facilitators and ask who can bring a projector", "status": "open", "due": "2026-10-14"],
                 ["noteId": "t3", "title": "Renew the domain", "status": "open"],
             ],

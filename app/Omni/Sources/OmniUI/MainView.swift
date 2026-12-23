@@ -71,27 +71,33 @@ struct DestinationView: View {
 
 struct ThreadRow: View {
     let thread: OmniThread
+    /// The row the iPad's sidebar has selected (its list does not say so to the row; the Mac's does,
+    /// by `backgroundProminence`, and only while the window is active).
+    var isSelected = false
     /// At the accessibility text sizes one line holds two or three words: let a title take
     /// three lines and its preview two, rather than cut both to "Pay the…".
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// The row is the selected one, on a filled blue: every colour made for a page is lost on it.
+    @Environment(\.backgroundProminence) private var prominence
+    private var selected: Bool { isSelected || prominence == .increased }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: thread.gone ? "bubble.left.and.exclamationmark.bubble.right" : StateStyle.symbol(thread.state))
-                .foregroundStyle(thread.gone ? Color.secondary : StateStyle.color(thread.state))
+                .foregroundStyle(selected ? Color.white : thread.gone ? Color.secondary : StateStyle.color(thread.state))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(ThreadGrouping.displayTitle(thread))
                     .fontWeight(thread.unread > 0 ? .semibold : .regular)
-                    .foregroundStyle(thread.gone ? Color.quietText : Color.primary)
+                    .foregroundStyle(selected ? Color.white : thread.gone ? Color.quietText : Color.primary)
                     .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
                 if let subtitle = ThreadGrouping.subtitle(thread) {
-                    Text(subtitle).font(.caption).foregroundStyle(Color.quietText).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                    Text(subtitle).font(.caption).foregroundStyle(selected ? Color.white : Color.quietText).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 }
             }
             Spacer(minLength: 4)
             if thread.unread > 0 {
-                Circle().fill(.tint).frame(width: 8, height: 8).accessibilityHidden(true)
+                Circle().fill(selected ? AnyShapeStyle(Color.white) : AnyShapeStyle(.tint)).frame(width: 8, height: 8).accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .combine)
@@ -121,7 +127,7 @@ enum StateStyle {
     static func color(_ state: ThreadState) -> Color {
         switch state {
         case .needsYou: return .orange
-        case .working: return .accentColor
+        case .working: return .omniAccent
         default: return .secondary
         }
     }
@@ -130,20 +136,18 @@ enum StateStyle {
 /// The thread sections, the empty state and the "agent unreachable" note, as list content.
 struct ThreadSections: View {
     let threads: ThreadListModel
+    var selectedID: String? = nil
     /// true in a sidebar whose list holds the selection; false where a row is a link that
     /// pushes the thread (the iPhone's list).
     var selectable = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("omni.history.collapsedSections") private var collapsedSections = ""
     /// Take a thread out of the list (the row's menu, or a swipe).
     var remove: (String) -> Void = { _ in }
 
     var body: some View {
         if threads.phase == .loading, threads.threads.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Loading threads…").font(.callout).foregroundStyle(Color.quietText)
-            }
-            .accessibilityElement(children: .combine)
+            PlaceholderRows(label: "Loading threads", count: 4, symbols: true).padding(.vertical, 6)
         }
         if let problem = threads.removeError {
             Label(problem, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Color.quietText)
@@ -179,18 +183,18 @@ struct ThreadSections: View {
                     ForEach(section.threads) { thread in
                         Group {
                             if selectable {
-                                ThreadRow(thread: thread).tag(Destination.thread(thread.id))
+                                ThreadRow(thread: thread, isSelected: thread.id == selectedID).tag(Destination.thread(thread.id))
                             } else {
                                 NavigationLink(value: Destination.thread(thread.id)) { ThreadRow(thread: thread) }
                             }
                         }
                         .accessibilityIdentifier("thread.\(thread.id)")
                         .contextMenu {
-                            Button(thread.gone ? "Remove from List" : "Archive Thread") { remove(thread.id) }
+                            Button(thread.gone ? "Remove from List" : "Archive Thread", systemImage: thread.gone ? "minus.circle" : "archivebox") { remove(thread.id) }
                         }
                         #if os(iOS)
                         .swipeActions(edge: .trailing) {
-                            Button(thread.gone ? "Remove" : "Archive") { remove(thread.id) }
+                            Button(thread.gone ? "Remove" : "Archive", systemImage: thread.gone ? "minus.circle" : "archivebox") { remove(thread.id) }
                                 .tint(.gray)
                         }
                         #endif
@@ -200,13 +204,20 @@ struct ThreadSections: View {
                 if section.id == "new-replies" {
                     Text("New replies (\(section.threads.count))")
                 } else {
-                    Button { toggleSection(section) } label: {
+                    Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { toggleSection(section) } } label: {
                         HStack {
                             Text("\(section.title) (\(section.threads.count))")
                             Spacer()
-                            Image(systemName: isCollapsed(section) ? "chevron.right" : "chevron.down")
-                        }.frame(minHeight: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                            Image(systemName: "chevron.right")
+                                .imageScale(.small)
+                                .rotationEffect(.degrees(isCollapsed(section) ? 0 : 90))
+                                .accessibilityHidden(true)
+                        }
+                        #if os(macOS)
+                        .padding(.trailing, 8)
+                        #endif
+                        .frame(minHeight: Metrics.control).contentShape(Rectangle())
+                    }.buttonStyle(.pressable)
                     .accessibilityLabel("\(section.title), \(section.threads.count) conversations")
                     .accessibilityHint(isCollapsed(section) ? "Expand history section" : "Collapse history section")
                 }
@@ -240,7 +251,7 @@ struct SidebarList: View {
                 .badge(session.needsYouCount)
                 .tag(Destination.needsYou)
                 .accessibilityIdentifier("nav.needsYou")
-            ThreadSections(threads: session.threads) { id in Task { await session.removeThread(id) } }
+            ThreadSections(threads: session.threads, selectedID: selectedThreadID) { id in Task { await session.removeThread(id) } }
             Section("Recurring") {
                 row("Recurring jobs", "arrow.triangle.2.circlepath").tag(Destination.recurring)
                     .accessibilityIdentifier("nav.recurring")
@@ -248,7 +259,16 @@ struct SidebarList: View {
         }
         #if os(iOS)
         .scrollDismissesKeyboard(.immediately)
+        // The selected row is filled with the tint, under white words.
+        .tint(Color.omniAccentFill)
         #endif
+    }
+
+    private var selectedThreadID: String? {
+        #if os(iOS)
+        if case .thread(let id) = session.destination { return id }
+        #endif
+        return nil
     }
 
     /// A sidebar row whose words wrap at large text sizes instead of being cut.
@@ -300,6 +320,7 @@ struct SplitMainView: View {
         .sheet(isPresented: $showingSettings) { SettingsSheet(app: app, isPresented: $showingSettings) }
         #endif
         .environment(\.navigator, Navigator { session.destination = $0 })
+        .environment(\.attachmentService, session.attachmentService)
         .onChange(of: session.searchRequests) { searchPresented = true }
         .task(id: threads.searchText) {
             // Wait for a pause in typing before asking the server.
@@ -364,6 +385,7 @@ struct TabMainView: View {
             }
         }
         .environment(\.navigator, Navigator { open($0) })
+        .environment(\.attachmentService, session.attachmentService)
         .sheet(isPresented: $showingNewThread) {
             NavigationStack {
                 NewThreadView(session: session)

@@ -1,30 +1,61 @@
 @preconcurrency import AVFoundation
 import Observation
+import OmniClient
 import OmniCore
 import OmniVoiceKit
 
 @MainActor protocol ConversationSpeechOutput: AnyObject {
     func speak(_ text: String, identifier: String?, rate: Float, completion: @escaping @MainActor () -> Void)
     func playAudio(_ data: Data, completion: @escaping @MainActor () -> Void) throws
+    /// Plays live PCM as it arrives. Exactly one callback runs: `completion` once the
+    /// last buffer was heard, or `failedBeforeAudio` when the stream failed or ended
+    /// before any sample (a failure of that passage only, never of the session).
+    func playStream(_ stream: PCMVoiceStream, failedBeforeAudio: @escaping @MainActor () -> Void, completion: @escaping @MainActor () -> Void) throws
     func stop()
     func configureDuplex(_ audio: AudioIO?)
     func configureDiagnostic(_ receive: @escaping @Sendable (VoiceDiagnosticEvent) -> Void)
     func configureFailure(_ receive: @escaping @MainActor (String) -> Void)
+    /// Seconds of the current passage actually played, when the output can tell.
+    var playedSeconds: Double? { get }
+    /// The current passage's length in seconds, when known.
+    var passageDuration: Double? { get }
+    /// Starts the played position over for the next passage.
+    func resetPlaybackPosition()
+    /// Numbers for the streamed passage that ended last (no text), when the output keeps them.
+    var lastStreamSummary: StreamPassageSummary? { get }
 }
 
 @MainActor extension ConversationSpeechOutput {
+    var lastStreamSummary: StreamPassageSummary? { nil }
     func playAudio(_ data: Data, completion: @escaping @MainActor () -> Void) throws {
         throw VoiceFailure.unavailable("Encoded speech playback is unavailable.")
+    }
+    func playStream(_ stream: PCMVoiceStream, failedBeforeAudio: @escaping @MainActor () -> Void, completion: @escaping @MainActor () -> Void) throws {
+        throw VoiceFailure.unavailable("Streamed speech playback is unavailable.")
     }
     func configureDuplex(_ audio: AudioIO?) {}
     func configureFailure(_ receive: @escaping @MainActor (String) -> Void) {}
     func configureDiagnostic(_ receive: @escaping @Sendable (VoiceDiagnosticEvent) -> Void) {}
+    var playedSeconds: Double? { nil }
+    var passageDuration: Double? { nil }
+    func resetPlaybackPosition() {}
 }
 
 /// One playback owner for all voice panels; previews cannot overlap capture or replies.
 @MainActor @Observable final class ConversationSpeech {
     static let shared = ConversationSpeech(output: AppleSpeechOutput())
-    static let preferences = SpeechPreferences(defaultLanguage: AVSpeechSynthesisVoice.currentLanguageCode())
+    static let preferences = SpeechPreferences(defaultLanguage: deviceLanguage())
+    /// The person's own language and region ("en-US"). Read from the locale: asking the speech service
+    /// (`AVSpeechSynthesisVoice.currentLanguageCode()`) makes the main thread wait for another process
+    /// just as the first conversation opens.
+    nonisolated static func deviceLanguage(preferred: String? = Locale.preferredLanguages.first, region: String? = Locale.current.region?.identifier) -> String {
+        let language = Locale.Language(identifier: preferred ?? "en-US")
+        guard let code = language.languageCode?.identifier else { return "en-US" }
+        // The language's own region when it names one; else the device's.
+        let named = language.region?.identifier
+        guard let region = named ?? region else { return code }
+        return "\(code)-\(region)"
+    }
     private(set) var isPreviewing = false
     private let output: any ConversationSpeechOutput
     private let diagnostic: @Sendable (VoiceDiagnosticEvent) -> Void
@@ -98,18 +129,38 @@ import OmniVoiceKit
         for segment in segments { enqueue(segment, identifier: identifier, rate: rate) }
     }
     func playAudio(_ data: Data, owner: UUID) throws {
+        try claimPlayback(owner: owner)
+        try enqueueAudio(data, owner: owner)
+    }
+    /// Streamed PCM: the same guards, ownership and drain accounting as `playAudio`.
+    /// `failedBeforeAudio` runs (before the drain resolves) when the stream produced no
+    /// sound; the caller then falls back for that passage. Playback is not failed.
+    func playStream(_ stream: PCMVoiceStream, owner: UUID, failedBeforeAudio: @escaping @MainActor () -> Void = {}) throws {
+        try claimPlayback(owner: owner)
+        let request = generation
+        try enqueuePlayback(owner: owner) { done in
+            try output.playStream(stream, failedBeforeAudio: { [weak self] in
+                guard let self, self.generation == request else { return }
+                failedBeforeAudio(); done()
+            }, completion: done)
+        }
+    }
+    private func claimPlayback(owner: UUID) throws {
         guard recordingOwner == nil else { throw VoiceFailure.unavailable("Microphone capture is still active.") }
         guard pending == 0 || isPreviewing else { throw VoiceFailure.unavailable("Reply playback is still active.") }
         if isPreviewing || playbackOwner != owner { stopAll() }
         if duplexOwner != owner { output.configureDuplex(nil); duplexOwner = nil }
         playbackOwner = owner
-        try enqueueAudio(data, owner: owner)
     }
     private func enqueueAudio(_ data: Data, owner: UUID) throws {
+        try enqueuePlayback(owner: owner) { try output.playAudio(data, completion: $0) }
+    }
+    /// One pending/generation/drain path for every generated-audio start.
+    private func enqueuePlayback(owner: UUID, start: (@escaping @MainActor () -> Void) throws -> Void) throws {
         pending += 1
         let request = generation
         do {
-            try output.playAudio(data) { [weak self] in
+            try start { [weak self] in
                 guard let self, self.generation == request else { return }
                 self.pending -= 1
                 if self.pending == 0 {
@@ -125,6 +176,16 @@ import OmniVoiceKit
             if pending == 0 { isPreviewing = false; previewLease = nil; cancelPreview = nil; playbackOwner = nil; resolveDrain(owner: owner) }
             throw error
         }
+    }
+    func isPlaying(owner: UUID) -> Bool { playbackOwner == owner && pending > 0 }
+    func playedSeconds(owner: UUID) -> Double? { playbackOwner == owner ? output.playedSeconds : nil }
+    func passageDuration(owner: UUID) -> Double? { playbackOwner == owner ? output.passageDuration : nil }
+    /// Numbers for the streamed passage that ended last (no text).
+    var lastStreamSummary: StreamPassageSummary? { output.lastStreamSummary }
+    /// Never resets another owner's playing passage.
+    func resetPlaybackPosition(owner: UUID) {
+        guard playbackOwner == nil || playbackOwner == owner else { return }
+        output.resetPlaybackPosition()
     }
     func waitForPlayback(owner: UUID) async {
         guard playbackOwner == owner, pending > 0 else { return }
@@ -162,7 +223,30 @@ import OmniVoiceKit
     }
 }
 
-@MainActor private final class AppleSpeechOutput: NSObject, ConversationSpeechOutput, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+/// Where a passage's played position comes from, chosen when it starts: the buffered player, the
+/// played-buffer counter, or nothing (non-duplex system speech). Counting played audio for a passage
+/// with no source adopts the counter, so a streamed player only has to count what it plays.
+struct PlaybackPosition: Equatable {
+    enum Source: Equatable { case none, player, counter }
+    private(set) var source = Source.none
+    private(set) var counted = 0.0
+    private(set) var duration: Double?
+    mutating func start(_ source: Source, duration: Double?) { self.source = source; self.duration = duration }
+    mutating func count(_ seconds: Double) {
+        if source == .none { source = .counter }
+        counted += seconds
+    }
+    mutating func reset() { self = PlaybackPosition() }
+    func playedSeconds(playerTime: Double?) -> Double? {
+        switch source {
+        case .none: nil
+        case .player: playerTime
+        case .counter: counted
+        }
+    }
+}
+
+@MainActor final class AppleSpeechOutput: NSObject, ConversationSpeechOutput, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private let speaker = AVSpeechSynthesizer()
     private var duplex: AudioIO?
     private var encodedPlayer: AVAudioPlayer?
@@ -177,6 +261,17 @@ import OmniVoiceKit
     private var pcmPending: [ObjectIdentifier: Int] = [:]
     private var pcmEnded = Set<ObjectIdentifier>()
     private var completions: [ObjectIdentifier: @MainActor () -> Void] = [:]
+    private var streamPlayer: StreamedSpeechPlayer?
+    private var streamPlaybacks: [ObjectIdentifier: StreamedPassagePlayback] = [:]
+    private(set) var lastStreamSummary: StreamPassageSummary?
+    private var duplexSinks: [ObjectIdentifier: DuplexStreamSink] = [:]
+    private var streamFailures: [ObjectIdentifier: @MainActor () -> Void] = [:]
+    private var position = PlaybackPosition()
+    var playedSeconds: Double? { position.playedSeconds(playerTime: encodedPlayer?.currentTime) }
+    var passageDuration: Double? { position.duration }
+    func resetPlaybackPosition() { position.reset() }
+    /// The counting entry point for every played buffer (duplex `accept`, and any streamed player).
+    func countPlayed(_ seconds: Double) { position.count(seconds) }
     override init() {
         super.init(); speaker.delegate = self
         #if os(iOS)
@@ -193,6 +288,7 @@ import OmniVoiceKit
             #if os(iOS)
             speaker.usesApplicationAudioSession = true
             #endif
+            position.start(.counter, duration: nil) // system speech has no known length
             let bridge = SpeechPCMStream()
             let id = ObjectIdentifier(utterance)
             let previous = pcmDrainTask
@@ -219,6 +315,7 @@ import OmniVoiceKit
             #if os(iOS)
             speaker.usesApplicationAudioSession = false
             #endif
+            position.start(.none, duration: nil)
             speaker.speak(utterance)
         }
     }
@@ -239,6 +336,7 @@ import OmniVoiceKit
             let token = NSObject()
             let id = ObjectIdentifier(token)
             completions[id] = completion
+            position.start(.counter, duration: file.durationSeconds)
             encodedTask = Task { [weak self, token] in
                 await EncodedSpeechRead.withTemporaryFile(url) {
                     guard let self else { return }
@@ -271,7 +369,62 @@ import OmniVoiceKit
                 encodedPlayer = nil; encodedCompletion = nil
                 throw VoiceFailure.unavailable("The generated reply could not start playback.")
             }
+            position.start(.player, duration: player.duration)
         }
+    }
+    func playStream(_ stream: PCMVoiceStream, failedBeforeAudio: @escaping @MainActor () -> Void, completion: @escaping @MainActor () -> Void) throws {
+        guard stream.sampleRate == OmniVoiceStream.sampleRate else { throw VoiceFailure.unavailable("Streamed speech used an unsupported sample rate.") }
+        // One player for both paths: the passage is fed a little at a time and watched, so audio that arrives in
+        // one burst (an engine far faster than real time) cannot be stranded, and a stopped engine is restarted.
+        let sink: any StreamedSpeechSink
+        let ahead: Double
+        var duplexSink: DuplexStreamSink?
+        if let duplex {
+            // The echo-cancelled engine (talking over Omni): its queue admits 2 s, so hand it less than that.
+            let made = DuplexStreamSink(audio: duplex)
+            duplexSink = made; sink = made; ahead = 1.5
+        } else {
+            let player = streamPlayer ?? StreamedSpeechPlayer()
+            streamPlayer = player
+            try player.start()
+            sink = player; ahead = 4
+        }
+        let token = NSObject()
+        let id = ObjectIdentifier(token)
+        completions[id] = completion; streamFailures[id] = failedBeforeAudio
+        if let duplexSink { duplexSinks[id] = duplexSink }
+        let request = playbackGeneration
+        position.start(.counter, duration: nil)
+        let playback = StreamedPassagePlayback(sink: sink, stream: stream, aheadSeconds: ahead, diagnostic: diagnostic, heard: { [weak self] seconds in
+            guard let self, self.playbackGeneration == request, self.completions[id] != nil else { return }
+            self.countPlayed(seconds)
+        }, finished: { [weak self, token] summary in
+            _ = token // keeps the identifier unique while the passage plays
+            guard let self, self.playbackGeneration == request else { return }
+            self.streamPlaybacks.removeValue(forKey: id)
+            self.duplexSinks.removeValue(forKey: id)?.invalidate()
+            self.lastStreamSummary = summary
+            switch summary.outcome {
+            case .failedBeforeAudio: self.failBeforeAudio(id)
+            case .stalled:
+                // Could not be recovered: end the playback visibly, never in silence.
+                guard self.completions[id] != nil else { return }
+                self.receiveFailure?("The reply's audio stopped and could not be restarted.")
+            case .played, .truncated, .cancelled: self.finishStream(id)?()
+            }
+        })
+        streamPlaybacks[id] = playback
+        playback.start()
+    }
+    /// Forgets a stream and returns its completion, if it had not completed yet.
+    @discardableResult private func finishStream(_ id: ObjectIdentifier) -> (@MainActor () -> Void)? {
+        streamFailures.removeValue(forKey: id)
+        return completions.removeValue(forKey: id)
+    }
+    private func failBeforeAudio(_ id: ObjectIdentifier) {
+        let failed = streamFailures[id]
+        guard finishStream(id) != nil else { return }
+        failed?()
     }
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         let retained = RetainedPlayer(player: player)
@@ -301,18 +454,26 @@ import OmniVoiceKit
         encodedGeneration += 1; encodedTask?.cancel(); encodedTask = nil
         encodedPlayer?.stop(); encodedPlayer = nil; encodedCompletion = nil
         pcmTasks.values.forEach { $0.cancel() }; pcmTasks = [:]; pcmDrainTask = nil
+        streamFailures = [:]
+        streamPlaybacks.values.forEach { $0.cancel() }; streamPlaybacks = [:]
+        duplexSinks.values.forEach { $0.invalidate() }; duplexSinks = [:]
+        streamPlayer?.stop()
         completions.removeAll(); pcmPending = [:]; pcmEnded = []
+        resetPlaybackPosition()
         duplex?.silencePlayback(); speaker.stopSpeaking(at: .immediate)
     }
     private func accept(_ buffer: AVAudioPCMBuffer, id: ObjectIdentifier) async {
         guard completions[id] != nil else { return }
         pcmPending[id, default: 0] += 1
         let playbackRequest = playbackGeneration
+        let seconds = buffer.format.sampleRate > 0 ? Double(buffer.frameLength) / buffer.format.sampleRate : 0
         do {
             guard let duplex else { throw SpeechPlaybackFailure.routeLost }
             try await duplex.play(buffer) { [weak self] in
                 Task { @MainActor in
                     guard let self, self.playbackGeneration == playbackRequest, self.completions[id] != nil else { return }
+                    // Counted for every played buffer, before any per-path handling.
+                    self.countPlayed(seconds)
                     self.pcmPending[id, default: 0] -= 1; self.completePCM(id)
                 }
             }

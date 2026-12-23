@@ -37,7 +37,15 @@ public final class ThreadModel {
     public private(set) var connection: Connection = .idle
     public private(set) var sendState: SendState = .idle
     /// The message being delivered, or kept after a failed delivery.
-    public private(set) var pendingText: String?
+    public private(set) var pendingText: String? {
+        didSet { if pendingText == nil { pendingAttachments = [] } }
+    }
+    /// The pictures that message carries (with it from the press of Send until the server lists it).
+    public private(set) var pendingAttachments: [ComposerAttachment] = []
+    /// The pictures waiting in the composer.
+    public let attachments: AttachmentTray
+    /// Uploaded pictures already read for a thumbnail, by upload id.
+    private var thumbnails: [String: Data] = [:]
     /// Why the last turn did not finish (plain words); nil after a turn that worked.
     public private(set) var turnEnded: String?
     /// A problem with the live connection that reconnecting did not fix.
@@ -53,7 +61,11 @@ public final class ThreadModel {
     /// The thread's `lastSeq` when its stored events were last read for a failed turn's reason.
     private var outcomeReadAtSeq: Int?
     /// The composer's text.
-    public var draft = ""
+    public var draft = "" { didSet { keepDraft() } }
+    /// The models this conversation may be switched to; nil until read (or when the server has none).
+    public private(set) var modelMenu: ModelMenu?
+    /// Why the last model change did not happen (plain words); nil after one that worked.
+    public private(set) var modelProblem: String?
 
     private let service: any OmniService
     private let approvals: ApprovalCenter
@@ -65,13 +77,21 @@ public final class ThreadModel {
     /// The last persisted event applied or skipped: where a re-attach resumes.
     private var cursor = 0
     private var pendingKey: IdempotencyKey?
+    private let drafts: DraftStore?
+    /// An attempt to send the pending message ended without an answer, so it may have arrived —
+    /// whatever a later attempt says.
+    private var mayHaveArrived = false
+    /// The pending message definitely never reached the server.
+    private var undelivered = false { didSet { if undelivered != oldValue { keepDraft() } } }
+    /// Whether the pending message is a voice turn; kept so a retry resends it as one.
+    private var pendingSpoken = false
     private var followTask: Task<Void, Never>?
     private var followGeneration = 0
     /// Told when the server says the thread is gone, so the list can show it too.
     private let onUnavailable: @MainActor (String) -> Void
     private var isLoading = false
     private var createdVoiceTurn: String?
-    private var createdVoicePrompt: String?
+    private var createdPrompt: String?
     private var replayedVoiceTurn: String?
     public private(set) var completedVoiceTurnID: String?
     private var lastSendAccepted = false
@@ -82,7 +102,7 @@ public final class ThreadModel {
     /// Creation accepts the first prompt before the new chat can read its history.
     /// Keep that accepted message visible until the server lists it, even if the
     /// first completed snapshot has only the reply.
-    public func rememberCreatedVoicePrompt(_ prompt: String) { createdVoicePrompt = prompt }
+    public func rememberCreatedPrompt(_ prompt: String) { createdPrompt = prompt }
     public func takeCompletedVoiceTimeline() -> [TimelineItem] {
         let result = completedVoiceTimeline
         completedVoiceTimeline = []
@@ -91,19 +111,108 @@ public final class ThreadModel {
     }
 
     private let onRead: @MainActor (String, Int) -> Void
-    init(threadID: String, service: any OmniService, approvals: ApprovalCenter, cards: CardsModel? = nil, sink: ErrorSink, sleep: @escaping @Sendable (Duration) async throws -> Void, onRead: @escaping @MainActor (String, Int) -> Void = { _, _ in }, onUnavailable: @escaping @MainActor (String) -> Void = { _ in }) {
+    init(threadID: String, service: any OmniService, approvals: ApprovalCenter, cards: CardsModel? = nil, sink: ErrorSink, sleep: @escaping @Sendable (Duration) async throws -> Void, drafts: DraftStore? = nil, onRead: @escaping @MainActor (String, Int) -> Void = { _, _ in }, onUnavailable: @escaping @MainActor (String) -> Void = { _ in }) {
         self.onRead = onRead
         self.threadID = threadID
         self.service = service
+        self.attachments = AttachmentTray(service: service, describe: { sink.describe($0) })
         self.approvals = approvals
         self.cards = cards
         self.sink = sink
         self.sleep = sleep
         self.onUnavailable = onUnavailable
+        self.drafts = drafts
+        self.draft = drafts?.text(for: threadID) ?? ""
+    }
+
+    /// Keep the unsent words for the next launch: the box's text, joined to a message the server
+    /// certainly did not take. One that MAY have arrived is not kept: finding it in the box again
+    /// would invite sending it twice.
+    private func keepDraft() {
+        guard let drafts else { return }
+        if undelivered, let pendingText {
+            drafts.set(draft.isEmpty || pendingText.isEmpty ? pendingText + draft : pendingText + "\n" + draft, for: threadID)
+        } else {
+            drafts.set(draft, for: threadID)
+        }
     }
 
     public var isRunning: Bool { activeTurnID != nil }
-    public var canSend: Bool { !isUnavailable && !isRunning && sendState != .sending && pendingText == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    // MARK: Model (this conversation only)
+
+    /// The server offers a choice of model.
+    public var offersModelChoice: Bool { modelMenu?.enabled == true && !(modelMenu?.models.isEmpty ?? true) }
+
+    /// What this conversation uses: its chosen model, else the agent's default.
+    public var modelLabel: String {
+        if let choice = thread?.modelChoice {
+            return modelMenu?.models.first(where: { $0.choice == choice })?.displayName ?? choice.model
+        }
+        return modelMenu?.hermesDefault.map { "Default (\($0.model))" } ?? "Default"
+    }
+
+    /// The chip under the message box: the chosen model's own name, else the default's wording.
+    public var modelChipName: String { thread?.modelChoice?.model ?? modelLabel }
+
+    /// Read the picker's list: when the thread opens, and again when the app comes back to the
+    /// front. A server without it (or an error on the first read) simply offers no picker; an
+    /// error on a later read keeps the list already shown.
+    public func loadModels() async {
+        if let menu = try? await service.models() { modelMenu = menu }
+    }
+
+    /// Switch THIS conversation to a model (nil = the agent's default) from a tap. The next turn
+    /// uses it; other conversations and the agent's default are untouched. Not retried.
+    public func chooseModel(_ choice: ModelChoice?) async {
+        if let choice, modelMenu?.models.first(where: { $0.choice == choice })?.available != true { return }
+        modelProblem = nil
+        do {
+            thread = try await service.setThreadModel(threadID, choice)
+        } catch {
+            modelProblem = sink.describe(error) ?? nil
+        }
+    }
+    /// A message needs words or a picture; it waits for uploads to finish, and is held back while
+    /// the conversation's model cannot read the pictures attached.
+    public var canSend: Bool {
+        guard !isUnavailable, !isRunning, sendState != .sending, pendingText == nil, !attachments.isUploading else { return false }
+        if attachments.ready.isEmpty { return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Only a picture needs a model that sees; a document is read by the agent on any model.
+        return attachmentBlock == nil || !attachments.hasReadyImage
+    }
+
+    // MARK: Attachments
+
+    /// Why a PICTURE cannot be attached in this conversation right now (its model reads text
+    /// only); nil when it can, or when the server has not said either way. Documents always can.
+    public var attachmentBlock: String? {
+        if let choice = thread?.modelChoice {
+            guard modelMenu?.models.first(where: { $0.choice == choice })?.vision == false else { return nil }
+            return "\(choice.model) can’t read pictures. Choose another model to attach one."
+        }
+        guard modelMenu?.hermesDefaultVision == false else { return nil }
+        return "The default model can’t read pictures. Choose another model to attach one."
+    }
+
+    /// The pictures a stored message was sent with (`itemID`: its timeline row's id).
+    public func attachments(forMessage itemID: String) -> [OmniUpload] {
+        guard let detail else { return [] }
+        for (index, message) in detail.messages.enumerated() where !message.attachments.isEmpty {
+            if ThreadTimeline.messageID(index: index, message: message) == itemID { return message.attachments }
+        }
+        return []
+    }
+
+    /// An uploaded picture's bytes for a thumbnail (read once, then kept while the thread is open).
+    /// Nil when it cannot be read: removed, expired, or the server is unreachable.
+    public func thumbnail(for upload: OmniUpload) async -> Data? {
+        if let known = thumbnails[upload.id] { return known }
+        if let mine = pendingAttachments.first(where: { $0.upload?.id == upload.id }) { return mine.preview }
+        guard !upload.expired, let data = try? await service.uploadData(upload.id) else { return nil }
+        thumbnails[upload.id] = data
+        return data
+    }
     public var title: String { thread.map(ThreadGrouping.displayTitle) ?? "Thread" }
 
     /// Everything the transcript shows, top to bottom.
@@ -125,8 +234,8 @@ public final class ThreadModel {
             if case .card(let id, _) = item { liveCards.insert(id) }
         }
         var items = detail.map { ThreadTimeline.history($0, excludingApprovals: liveApprovals.union(owned), excludingCards: liveCards) } ?? []
-        if let createdVoicePrompt {
-            items.insert(.message(id: "created-voice", role: .user, text: createdVoicePrompt, at: nil), at: 0)
+        if let createdPrompt {
+            items.insert(.message(id: "created", role: .user, text: ThreadTimeline.userText(createdPrompt), at: nil), at: 0)
         }
         if let pendingText {
             if case .failed = sendState {
@@ -177,6 +286,8 @@ public final class ThreadModel {
     public func close() {
         isOpen = false
         stopFollowing()
+        // Its rows stay alive in an eager stack; a video in them must not keep playing.
+        PlaybackGate.pauseAll()
     }
 
     /// A notice named this thread (an agent-initiated message, a decision, a new card).
@@ -247,8 +358,9 @@ public final class ThreadModel {
     }
 
     private func apply(_ fresh: ThreadDetail) {
-        if let createdVoicePrompt, fresh.messages.contains(where: { $0.role == .user && $0.text == createdVoicePrompt }) {
-            self.createdVoicePrompt = nil
+        // It is the thread's first message: any stored message of the owner's is that one.
+        if createdPrompt != nil, fresh.messages.contains(where: { $0.role == .user }) {
+            self.createdPrompt = nil
         }
         detail = fresh
         thread = fresh.thread
@@ -266,16 +378,51 @@ public final class ThreadModel {
     // MARK: Sending
 
     /// Send the composer's text. One new `Idempotency-Key` per press.
-    @discardableResult public func send() async -> Bool {
+    @discardableResult public func send(spoken: Bool = false) async -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSend, !text.isEmpty else { return false }
+        guard canSend else { return false }
+        let pictures = attachments.takeReady()
+        guard !text.isEmpty || !pictures.isEmpty else { return false }
+        draft = ""
+        return await begin(text, spoken: spoken, attachments: pictures)
+    }
+
+    /// Send `text` as a spoken turn. A running turn leaves the words with the voice layer (it holds
+    /// them again); any other refusal, here or from the server, keeps them in the composer.
+    @discardableResult public func sendSpoken(_ text: String) async -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isRunning else { return false }
+        guard !isUnavailable, sendState != .sending, pendingText == nil else {
+            keepSpokenWords(text)
+            return false
+        }
+        return await begin(text, spoken: true)
+    }
+
+    private func begin(_ text: String, spoken: Bool, attachments pictures: [ComposerAttachment] = []) async -> Bool {
         completedVoiceTimeline = []; completedVoiceTurnID = nil
         lastSendAccepted = false
-        draft = ""
         pendingText = text
+        pendingAttachments = pictures
+        // What was just uploaded is what the thumbnail shows: no need to read it back.
+        for picture in pictures { if let id = picture.upload?.id { thumbnails[id] = picture.preview } }
         pendingKey = .random()
+        mayHaveArrived = false
+        pendingSpoken = spoken
         await deliver()
         return lastSendAccepted
+    }
+
+    /// Hand a message the server did not take back to the composer: typed text only.
+    private func returnToDraft(_ text: String, keepSpoken: Bool = true) {
+        if !pendingSpoken { draft = text } else if keepSpoken { keepSpokenWords(text) }
+        // Its pictures go back to the composer too (they are still on the server, unsent).
+        attachments.restore(pendingAttachments)
+    }
+
+    /// Spoken words the turn did not take: join them after anything already typed.
+    private func keepSpokenWords(_ text: String) {
+        draft = draft.isEmpty ? text : draft + " " + text
     }
 
     /// Try the kept message again — with the key of the press that made it.
@@ -287,19 +434,23 @@ public final class ThreadModel {
     /// Give the kept message back to the composer instead of sending it.
     public func discardPending() {
         guard case .failed = sendState, let text = pendingText else { return }
-        draft = draft.isEmpty ? text : text + "\n" + draft
+        draft = draft.isEmpty || text.isEmpty ? text + draft : text + "\n" + draft
+        attachments.restore(pendingAttachments)
         pendingText = nil
         pendingKey = nil
+        undelivered = false
         sendState = .idle
     }
 
     private func deliver() async {
         guard let text = pendingText, let key = pendingKey else { return }
+        let spoken = pendingSpoken
+        undelivered = false
         sendState = .sending
         turnEnded = nil
         streamProblem = nil
         do {
-            let start = try await service.startTurn(threadID: threadID, text: text, idempotencyKey: key)
+            let start = try await service.startTurn(threadID: threadID, text: text, spoken: spoken, attachmentIDs: pendingAttachments.compactMap { $0.upload?.id }, idempotencyKey: key)
             sendState = .idle
             switch start {
             case .started(let turnId):
@@ -316,8 +467,9 @@ public final class ThreadModel {
                     await reload(showLoading: false)
                 }
             case .alreadyRunning(let turnId):
-                // Another turn is running: nothing was sent. Hand the text back and attach.
-                draft = text
+                // Another turn is running: nothing was sent. Hand typed text back and attach;
+                // spoken words stay with the voice layer.
+                returnToDraft(text, keepSpoken: false)
                 pendingText = nil
                 pendingKey = nil
                 if followTask == nil { startFollowing(turn: turnId, replayTurn: true) }
@@ -329,15 +481,17 @@ public final class ThreadModel {
             }
             if let e = error as? PrismError, case .rejected = e {
                 // A definite refusal: nothing to retry.
-                draft = text
+                returnToDraft(text)
                 pendingText = nil
                 pendingKey = nil
                 sendState = .idle
                 streamProblem = message
             } else if PlainLanguage.outcomeIsUnknown(error) {
+                mayHaveArrived = true
                 sendState = .failed(message: "It isn't clear whether your message arrived. Try again — it can't be sent twice.")
             } else {
                 sendState = .failed(message: message)
+                undelivered = !mayHaveArrived
             }
         }
     }
@@ -533,5 +687,19 @@ public final class ThreadModel {
         sendState = .idle
         apply(fresh)
         cursor = max(cursor, fresh.thread.lastSeq)
+    }
+}
+
+public extension ModelMenuEntry {
+    /// The second line of a menu entry: the provider, and for a model that cannot be chosen, why.
+    var menuDetail: String {
+        if available { return providerName }
+        let why = switch reason {
+        case "provider_not_signed_in": "not signed in"
+        case "model_not_listed": "not offered by the provider right now"
+        case "provider_unknown": "provider not set up"
+        default: "not available"
+        }
+        return "\(providerName) — \(why)"
     }
 }

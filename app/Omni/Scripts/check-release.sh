@@ -44,6 +44,11 @@ BIN="$DERIVED/Build/Products/Release/Omni.app/Contents/MacOS/Omni"
 hits="$( (strings -a "$BIN"; nm "$BIN" 2>/dev/null) | grep -cE "$NAMES" || true)"
 [ "$hits" = "0" ] || fail "the Release binary mentions the UI-test launch path ($hits places)"
 echo "check-release: binary — the Release build of Omni.app has no trace of it"
+# Videos: SwiftUI's AVKit helper (_AVKit_SwiftUI) is built on AVKit's classes. If the app links
+# the helper but not AVKit itself, opening a thread with a video aborts (2026-11-29 crash).
+links="$(otool -L "$BIN")"
+echo "$links" | grep -q '/AVKit.framework/' || fail "the Release binary does not link AVKit, so a thread with a video crashes"
+echo "check-release: binary — AVKit is linked, so videos can play"
 for DEBUG_BIN in "$HERE"/.build/*/Build/Products/Debug/Omni.app/Contents/MacOS/Omni*; do
   [ -f "$DEBUG_BIN" ] || continue
   if (strings -a "$DEBUG_BIN"; find "$(dirname "$DEBUG_BIN")" -name '*.dylib' -exec strings -a {} + 2>/dev/null) | grep -qE "$NAMES"; then

@@ -17,6 +17,10 @@ import XCTest
         var failStart = false
         var cancelled = 0
         var speech: [String] = []
+        var cues: [VoiceCue] = []
+        var cuePhrases: [String] = []
+        /// Speech and cues in the order they reached the device.
+        var events: [String] = []
         func start() async throws {
             starts += 1
             if wait { await withCheckedContinuation { gate = $0 } }
@@ -28,7 +32,8 @@ import XCTest
             return recognized
         }
         func cancel() { cancelled += 1 }
-        func speak(_ text: String) { speech.append(text) }
+        func speak(_ text: String) { speech.append(text); events.append("speak:\(text)") }
+        func speakCue(_ cue: VoiceCue, phrase: String) { cues.append(cue); cuePhrases.append(phrase); events.append("cue:\(phrase)") }
         func waitForPlayback() async {
             if holdPlayback { await withCheckedContinuation { playbackGate = $0 } }
         }
@@ -115,14 +120,14 @@ import XCTest
         XCTAssertEqual(submitted, "What is next?")
         voice.consume([.streamingText(id: "b1", text: "First answer. More", isFinal: false)], running: true)
         voice.consume([.streamingText(id: "b1", text: "First answer. More", isFinal: false)], running: true)
-        XCTAssertTrue(audio.speech.isEmpty, "Incomplete Markdown must not leak into narration")
+        XCTAssertEqual(audio.speech, ["First answer."], "Only completed sentences are spoken while streaming, once")
         let completed: [TimelineItem] = [.streamingText(id: "b1", text: "First answer. More detail.", isFinal: true)]
         voice.consume(completed, running: false)
         voice.consume(completed, running: false)
-        XCTAssertEqual(audio.speech, ["First answer. More detail."])
+        XCTAssertEqual(audio.speech, ["First answer.", "More detail."])
         voice.cancel()
         voice.consume([.streamingText(id: "b2", text: "Late answer.", isFinal: true)], running: false)
-        XCTAssertEqual(audio.speech.count, 1)
+        XCTAssertEqual(audio.speech.count, 2)
     }
     func testPreviousAnswerBaselineIsNotReadAsNewVoiceResponse() async {
         let audio = Audio(); let voice = VoiceConversation(audio: audio)
@@ -161,7 +166,7 @@ import XCTest
         audio.playbackGate?.resume()
         while audio.starts == 1 { await Task.yield() }
         XCTAssertEqual(voice.state, .listening)
-        XCTAssertEqual(audio.speech, ["First sentence. Final."])
+        XCTAssertEqual(audio.speech, ["First sentence.", "Final."])
     }
     func testEndMuteAndPrivacyPreventLatePlaybackRestart() async {
         for action in 0..<3 {
@@ -275,4 +280,58 @@ import XCTest
         }
     }
 
+
+    // MARK: Sentence streaming (Task 5)
+
+    func testSentenceSpokenWhileRunning() async {
+        let audio = Audio(); let voice = VoiceConversation(audio: audio)
+        await voice.start(); await voice.finish { _ in true }
+        voice.consume([.streamingText(id: "a", text: "Sure. I can", isFinal: false)], running: true)
+        XCTAssertEqual(audio.speech, ["Sure."])
+        XCTAssertEqual(voice.state, .answering)
+        voice.consume([.streamingText(id: "a", text: "Sure. I can do that. Next", isFinal: false)], running: true)
+        XCTAssertEqual(audio.speech, ["Sure.", "I can do that."])
+        // Only assistant streaming blocks are narrated.
+        voice.consume([.message(id: "m", role: .assistant, text: "Stored text. More.", at: nil),
+                       .tool(id: "t", name: "gcal", ok: true, summary: "Summary text. More.", running: false)], running: true)
+        XCTAssertEqual(audio.speech, ["Sure.", "I can do that."])
+        voice.cancel()
+    }
+    func testFinalBlockSpeaksOnlyRemainder() async {
+        let audio = Audio(); let voice = VoiceConversation(audio: audio)
+        await voice.start(); await voice.finish { _ in true }
+        voice.consume([.streamingText(id: "a", text: "One. Two. Thr", isFinal: false)], running: true)
+        XCTAssertEqual(audio.speech, ["One.", "Two."])
+        voice.agentDidComplete([.streamingText(id: "a", text: "One. Two. Three.", isFinal: true)])
+        voice.consume([.streamingText(id: "a", text: "One. Two. Three.", isFinal: true)], running: false)
+        XCTAssertEqual(audio.speech, ["One.", "Two.", "Three."])
+        voice.cancel()
+    }
+    func testRewrittenBlockStopsStreamingAndIsNotRepeated() async {
+        let audio = Audio(); let voice = VoiceConversation(audio: audio)
+        await voice.start(); await voice.finish { _ in true }
+        voice.consume([.streamingText(id: "a", text: "Hello there. More", isFinal: false)], running: true)
+        XCTAssertEqual(audio.speech, ["Hello there."])
+        voice.consume([.streamingText(id: "a", text: "Hi again. Other text. More", isFinal: false)], running: true)
+        voice.agentDidComplete([.streamingText(id: "a", text: "Hi again. Other text. Done.", isFinal: true)])
+        XCTAssertEqual(audio.speech, ["Hello there."], "A rewritten block must not repeat its opening")
+        voice.cancel()
+    }
+    func testSentenceToolSentenceOrder() async {
+        let audio = Audio(); let voice = VoiceConversation(audio: audio)
+        await voice.start(); await voice.finish { _ in true }
+        var timeline: [TimelineItem] = [.streamingText(id: "a", text: "Let me check. ", isFinal: false)]
+        voice.consume(timeline, running: true)
+        timeline = [.streamingText(id: "a", text: "Let me check.", isFinal: true),
+                    .tool(id: "t1", name: "gcal_list_events", ok: nil, summary: nil, running: true)]
+        voice.consume(timeline, running: true)
+        timeline[1] = .tool(id: "t1", name: "gcal_list_events", ok: true, summary: "3 events", running: false)
+        timeline.append(.streamingText(id: "b", text: "You have three events. The first", isFinal: false))
+        voice.consume(timeline, running: true)
+        timeline[2] = .streamingText(id: "b", text: "You have three events. The first is at nine.", isFinal: true)
+        voice.agentDidComplete(timeline)
+        XCTAssertEqual(audio.events, ["speak:Let me check.", "speak:You have three events.", "speak:The first is at nine."],
+                       "Sentences keep timeline order across a tool, with nothing repeated or skipped and no cue once prose started")
+        voice.cancel()
+    }
 }

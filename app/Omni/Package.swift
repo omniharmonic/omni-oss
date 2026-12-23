@@ -32,7 +32,13 @@ let package = Package(
         // The shared SwiftUI screens. The app target (App/, Omni.xcodeproj) is a thin shell.
         .target(name: "WakeAudioBridge"),
         .target(name: "WakeAudioBridgeTestSupport", dependencies: ["WakeAudioBridge"], path: "Tests/WakeAudioBridgeTestSupport"),
-        .target(name: "OmniUI", dependencies: ["WakeAudioBridge", "OmniCore", .product(name: "OmniVoiceKit", package: "OmniVoiceKit"), .product(name: "PrismModels", package: "PrismKit")]),
+        // AVKit is linked by name: the linker drops an import-only (autolinked) framework whose
+        // symbols the app never names, and SwiftUI's VideoPlayer then aborts with AVKit missing.
+        .target(
+            name: "OmniUI",
+            dependencies: ["WakeAudioBridge", "OmniCore", .product(name: "OmniVoiceKit", package: "OmniVoiceKit"), .product(name: "PrismModels", package: "PrismKit")],
+            linkerSettings: [.linkedFramework("AVKit")]
+        ),
         // A command-line walk through the same calls the app makes, against the laptop dev
         // gateway only (Scripts/smoke.sh).
         .executableTarget(
