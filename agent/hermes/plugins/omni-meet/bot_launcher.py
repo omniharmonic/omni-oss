@@ -22,6 +22,22 @@ import sys
 
 REQUIRED = ("connect", "speak", "cancel_response", "close")
 
+#: Kept in step with meetbot.CATALOG_PACKAGE (a test checks). From Hermes 1.0 Google Meet is the catalog plugin
+#: google-meet: the parent passes its folder as our first argument, and we mount it under this package name the
+#: way the plugin's own bootstrap does (its ``__init__`` is not run). No argument: core's plugins.google_meet.
+CATALOG_PACKAGE = "google_meet_plugin"
+
+
+def bot_package(argv) -> str:
+    """The package to import the bot from, mounting the catalog plugin's folder when one is given."""
+    if len(argv) > 1 and os.path.isfile(os.path.join(argv[1], "meet_bot.py")):
+        import types
+        pkg = types.ModuleType(CATALOG_PACKAGE)
+        pkg.__path__ = [argv[1]]
+        sys.modules[CATALOG_PACKAGE] = pkg
+        return CATALOG_PACKAGE
+    return "plugins.google_meet"
+
 #: Kept in step with googleauth.CHROME / googleauth.user_agent (a test checks): this file runs as a bare
 #: script (``python -P bot_launcher.py``), outside the plugin package, so it cannot import them.
 CHROME_APP = "/Applications/Google Chrome.app"
@@ -466,9 +482,11 @@ def keep_captions_on(bot) -> bool:
 
 
 def main() -> None:
+    import importlib
+    package = bot_package(sys.argv)
     patched = False
     try:
-        from plugins.google_meet.realtime import openai_client
+        openai_client = importlib.import_module(package + ".realtime.openai_client")
         patched = disable_conversational_voice(openai_client)
     except Exception as exc:  # noqa: BLE001 — never let a patch failure stop listening
         sys.stderr.write("omni-meet: voice patch unavailable (%s)\n" % exc)
@@ -478,8 +496,7 @@ def main() -> None:
     else:
         sys.stderr.write("omni-meet: bot voice is Omni's speech path only\n")
     try:
-        import importlib
-        bot = importlib.import_module("plugins.google_meet.meet_bot")
+        bot = importlib.import_module(package + ".meet_bot")
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write("omni-meet: cannot import the bot (%s); running it unmodified\n" % exc)
         bot = None
@@ -494,7 +511,7 @@ def main() -> None:
             "on" if patch_launch(out_dir, profile, chrome_user_agent()) else "UNAVAILABLE",
             "armed" if keep_captions_on(bot) else "UNAVAILABLE"))
         sys.exit(bot.run_bot())
-    runpy.run_module("plugins.google_meet.meet_bot", run_name="__main__", alter_sys=True)
+    runpy.run_module(package + ".meet_bot", run_name="__main__", alter_sys=True)
 
 
 if __name__ == "__main__":

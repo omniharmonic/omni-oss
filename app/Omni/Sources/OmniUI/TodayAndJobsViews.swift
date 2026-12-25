@@ -297,7 +297,7 @@ struct JobRow: View {
     private func details(_ paused: Bool) -> String {
         var parts: [String] = []
         if paused { parts.append("Paused") }
-        if let schedule = JobPresentation.schedule(job) { parts.append(schedule) }
+        if let schedule = JobPresentation.scheduleWithZone(job) { parts.append(schedule) }
         if !paused, let next = JobPresentation.date(job.nextRunAt) {
             parts.append("next \(next.formatted(date: .abbreviated, time: .shortened))")
         }

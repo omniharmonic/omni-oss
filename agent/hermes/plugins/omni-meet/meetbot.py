@@ -4,12 +4,18 @@ Why not enable the stock ``google_meet`` plugin: its ``on_session_end`` hook sto
 when ANY Hermes session ends, and the gateway ends sessions all the time (the calendar cron alone runs
 every two minutes), so an attended meeting would be dropped within minutes; and its ``meet_say``
 speaks through OpenAI's conversational Realtime model. We import its modules (process manager, bot,
-auth) — they ship with Hermes whether the plugin is enabled or not — and start the bot through
-``bot_launcher.py``.
+auth) and start the bot through ``bot_launcher.py``.
+
+Where they live: up to Hermes 0.23 in core, as ``plugins.google_meet``. From Hermes 1.0 in the catalog
+plugin ``google-meet`` (``hermes plugins install google-meet``; installed, never enabled), at
+``$HERMES_HOME/plugins/google-meet``. That folder is not importable by name; the plugin's own bot bootstrap
+mounts it as the package ``google_meet_plugin`` without running its ``__init__``, and so does ``google_meet()``.
 
 The launch is redirected only for the spawn WE start (a context variable is set around our call to
 ``process_manager.start``): its ``subprocess`` module reference is replaced by a proxy whose ``Popen``
-rewrites exactly ``[python, "-P", "-m", "plugins.google_meet.meet_bot"]``. Any other call passes through.
+rewrites exactly the bot's own command — core's ``[python, "-P", "-m", "plugins.google_meet.meet_bot"]`` or the
+catalog plugin's ``[python, "-P", "-c", <bootstrap of google_meet_plugin.meet_bot>, <plugin dir>]`` — to
+``bot_launcher.py`` (with the plugin dir, when there is one). Any other call passes through.
 If google_meet's shape changes, ``check()`` says so and nothing is joined.
 
 The same spawn — and only it — gets the conductor's per-meeting recording decision in its environment:
@@ -20,7 +26,10 @@ removed otherwise, whatever the gateway's own environment holds (bot_launcher.au
 from __future__ import annotations
 
 import contextvars
+import importlib
 import os
+import sys
+import types
 import socket
 import subprocess as _subprocess
 from pathlib import Path
@@ -28,6 +37,9 @@ from typing import Any, Dict, List, Optional
 
 LAUNCHER = str(Path(__file__).resolve().parent / "bot_launcher.py")
 BOT_MODULE = "plugins.google_meet.meet_bot"
+#: Kept in step with bot_launcher.CATALOG_PACKAGE (a test checks; bot_launcher runs as a bare script).
+CATALOG_PACKAGE = "google_meet_plugin"
+CATALOG_BOT = CATALOG_PACKAGE + ".meet_bot"
 #: The bot refuses realtime without a key; ours never reaches OpenAI (bot_launcher), so a placeholder.
 LOCAL_VOICE_KEY = "omni-meet-local-voice"
 
@@ -38,14 +50,25 @@ _OURS: contextvars.ContextVar[bool] = contextvars.ContextVar("omni_meet_spawn", 
 _UNMUTE: contextvars.ContextVar[bool] = contextvars.ContextVar("omni_meet_unmute", default=False)
 
 
-def _is_bot(argv: Any) -> bool:
+def _is_core_bot(argv: Any) -> bool:
     return isinstance(argv, (list, tuple)) and len(argv) >= 3 and list(argv[-2:]) == ["-m", BOT_MODULE]
 
 
+def _is_catalog_bot(argv: Any) -> bool:
+    return (isinstance(argv, (list, tuple)) and len(argv) >= 5 and argv[-3] == "-c"
+            and isinstance(argv[-2], str) and CATALOG_BOT in argv[-2])
+
+
+def _is_bot(argv: Any) -> bool:
+    return _is_core_bot(argv) or _is_catalog_bot(argv)
+
+
 def rewrite_argv(argv: Any) -> Any:
-    """``[py, -P, -m, plugins.google_meet.meet_bot]`` → ``[py, -P, bot_launcher.py]``; else unchanged."""
-    if _OURS.get() and _is_bot(argv):
+    """The bot's own command → ``[py, -P, bot_launcher.py]`` (+ the catalog plugin's dir); else unchanged."""
+    if _OURS.get() and _is_core_bot(argv):
         return [*list(argv[:-2]), LAUNCHER]
+    if _OURS.get() and _is_catalog_bot(argv):
+        return [*list(argv[:-3]), LAUNCHER, argv[-1]]
     return argv
 
 
@@ -74,6 +97,43 @@ class _SubprocessProxy:
         return getattr(self._real, name)
 
 
+def catalog_dir() -> Path:
+    """Where Hermes 1.0 installs the catalog plugin google-meet."""
+    home = os.environ.get("HERMES_HOME")
+    if not home:
+        try:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        except Exception:  # noqa: BLE001 — outside Hermes (tests): the default home
+            home = str(Path.home() / ".hermes")
+    return Path(home) / "plugins" / "google-meet"
+
+
+def mount_catalog(path: Path) -> None:
+    """Make ``google_meet_plugin.*`` import from *path*, as the plugin's bot bootstrap does (no __init__ run)."""
+    pkg = sys.modules.get(CATALOG_PACKAGE)
+    if pkg is not None and list(getattr(pkg, "__path__", [])) == [str(path)]:
+        return
+    pkg = types.ModuleType(CATALOG_PACKAGE)
+    pkg.__path__ = [str(path)]
+    sys.modules[CATALOG_PACKAGE] = pkg
+
+
+def google_meet(sub: str):
+    """A google_meet module (``process_manager``, ``tools``, ``cli`` …): core's on Hermes ≤0.23, else the catalog
+    plugin's. Raises ImportError naming the install command when neither is there."""
+    try:
+        return importlib.import_module("plugins.google_meet." + sub)
+    except ImportError:
+        pass
+    d = catalog_dir()
+    if not (d / "process_manager.py").is_file():
+        raise ImportError("Google Meet is not installed: Hermes core has no plugins.google_meet and %s is missing "
+                          "(hermes plugins install google-meet; do not enable it)" % d)
+    mount_catalog(d)
+    return importlib.import_module("%s.%s" % (CATALOG_PACKAGE, sub))
+
+
 _pm = None
 
 
@@ -81,7 +141,7 @@ def pm():
     """google_meet.process_manager with our spawn proxy installed (idempotent)."""
     global _pm
     if _pm is None:
-        from plugins.google_meet import process_manager
+        process_manager = google_meet("process_manager")
         if not isinstance(process_manager.subprocess, _SubprocessProxy):
             process_manager.subprocess = _SubprocessProxy(process_manager.subprocess)
         _pm = process_manager
@@ -96,13 +156,15 @@ def check() -> List[str]:
         for name in ("start", "stop", "status"):
             if not callable(getattr(mod, name, None)):
                 problems.append("google_meet.process_manager.%s is gone" % name)
-        if "subprocess.Popen([sys.executable" not in Path(mod.__file__).read_text():
+        src = Path(mod.__file__).read_text()
+        core_spawn = "subprocess.Popen([sys.executable" in src
+        catalog_spawn = "subprocess.Popen(_bot_argv()" in src and CATALOG_BOT in str(getattr(mod, "_BOT_BOOTSTRAP", ""))
+        if not (core_spawn or catalog_spawn):
             problems.append("google_meet changed how it starts the bot")
     except Exception as exc:  # noqa: BLE001
         return ["google_meet is not importable: %s" % exc]
     try:
-        from plugins.google_meet.tools import check_meet_requirements
-        if not check_meet_requirements():
+        if not google_meet("tools").check_meet_requirements():
             problems.append("Playwright/Chromium for meetings is not installed (hermes pm install --extra google-meet)")
     except Exception as exc:  # noqa: BLE001
         problems.append("cannot check meeting requirements: %s" % exc)
@@ -110,8 +172,7 @@ def check() -> List[str]:
 
 
 def auth_state_path() -> Path:
-    from plugins.google_meet.cli import _auth_state_path
-    return Path(_auth_state_path())
+    return Path(google_meet("cli")._auth_state_path())
 
 
 def signed_in_account() -> Optional[str]:

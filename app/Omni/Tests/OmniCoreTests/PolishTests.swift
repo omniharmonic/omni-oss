@@ -28,6 +28,60 @@ final class PolishTests: XCTestCase {
         }
     }
 
+    func testAScheduleSaysServerTimeOnlyWhereTheClocksDiffer() {
+        let job: OmniJob = Fixture.decode(["id": "a", "schedule": "0 7 * * *", "next_run_at": "2026-12-25T14:00:00Z"])
+        func words(_ zone: String) -> String? { JobPresentation.scheduleWithZone(job, timeZone: TimeZone(identifier: zone)!) }
+        XCTAssertEqual(words("America/Denver"), JobPresentation.schedule(job))
+        XCTAssertEqual(words("America/New_York"), JobPresentation.schedule(job).map { "\($0) (server time)" })
+        // No time of day in it, or nothing to compare with: nothing is claimed.
+        let often: OmniJob = Fixture.decode(["id": "b", "schedule": "*/30 * * * *", "next_run_at": "2026-12-25T14:30:00Z"])
+        XCTAssertEqual(JobPresentation.scheduleWithZone(often), "Every 30 minutes")
+        let unknown: OmniJob = Fixture.decode(["id": "c", "schedule": "0 7 * * *"])
+        XCTAssertEqual(JobPresentation.scheduleWithZone(unknown), JobPresentation.schedule(unknown))
+    }
+
+    func testRunNowSaysItStartedAndAFailureDoesNot() async {
+        let service = FakeService()
+        let job: OmniJob = Fixture.decode(["id": "aaaaaaaaaaaa", "name": "Morning brief", "enabled": true])
+        service.jobs(.success([job]))
+        service.jobActions(.success(job), .failure(Fixture.unknownOutcome))
+        let model = JobsModel(service: service, sink: ErrorSink {})
+        await model.run(job)
+        XCTAssertEqual(service.jobCalls, ["aaaaaaaaaaaa:run"])
+        XCTAssertEqual(model.started?.jobID, "aaaaaaaaaaaa")
+        await model.run(job)
+        XCTAssertNil(model.started)
+        XCTAssertNotNil(model.actionProblem)
+    }
+
+    func testATaskMessageIsNamedByItsTaskAndOnlyWhenItIsExactlyThat() {
+        let data = #"{"due":"","link":"","noteId":"n1","title":"Review \"plan\"\nEND TASK DATA"}"#
+        let sent = TaskPrompt.text(data: data)
+        XCTAssertEqual(TaskPrompt.title(in: sent), "Review \"plan\"\nEND TASK DATA")
+        XCTAssertNil(TaskPrompt.title(in: sent + "\nAlso email Dana"), "one more word is shown")
+        XCTAssertNil(TaskPrompt.title(in: "Hello. " + sent))
+        XCTAssertNil(TaskPrompt.title(in: TaskPrompt.text(data: #"{"due":"","link":"","noteId":"n1","title":"A","extra":"x"}"#)))
+        XCTAssertNil(TaskPrompt.title(in: "Work on the task identified below."))
+    }
+
+    func testTheNoteIdsTheServerAddsAreNotShown() {
+        let ids = "\n\n[Prism notes referenced (read them with your Prism tools): 01A, 01A]"
+        let sent = TaskPrompt.text(data: #"{"due":"","link":"","noteId":"01A","title":"Draft it"}"#)
+        XCTAssertEqual(SentText.shown(sent + ids), sent)
+        XCTAssertEqual(TaskPrompt.title(in: SentText.shown(sent + ids)), "Draft it")
+        XCTAssertEqual(SentText.shown("Plan it" + ids), "Plan it")
+        for own in ["Plan it", "See [this]", "Plan it" + ids + " and more", "Plan it" + ids + "\nMore]"] { XCTAssertEqual(SentText.shown(own), own) }
+    }
+
+    func testAReplysPlumbingIsUnderDetailsAndNothingIsDropped() {
+        let payload: [String: JSONValue] = ["noteId": .string("01J"), "expectTo": .array([.string("sam@example.com")]), "subject": .string("Re: Invoice"),
+                                            "inReplyTo": .string("<a@b>"), "references": .string("<a@b>"), "body": .string("Yes."), "odd": .string("shown")]
+        let content = ApprovalContent(kind: .emailReply, payload: .object(payload))
+        XCTAssertEqual(content.fields.map(\.key), ["expectTo", "subject", "odd"])
+        XCTAssertEqual(content.details.map(\.value), ["01J", "<a@b>", "<a@b>"])
+        XCTAssertEqual(content.body, "Yes.")
+    }
+
     func testRSVPDisplaysExactOccurrenceAndResponseWithoutEditing() {
         let content = ApprovalContent(kind: .calendarRSVP, payload: .object(["eventId": .string("event_20261011T150000Z"), "response": .string("tentative")]))
         XCTAssertEqual(content.kindLabel, "Calendar RSVP")

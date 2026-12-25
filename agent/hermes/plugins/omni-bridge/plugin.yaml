@@ -13,6 +13,8 @@ description: >-
   thread from another surface. Inert without OMNI_SERVICE_TOKEN, in Buzz relay
   processes, and on every turn that is not an Omni turn (Telegram, desktop, CLI,
   and cron jobs those surfaces created).
+python_dependencies:
+  - pyyaml
 provides_tools:
   - omni_propose
   - omni_card

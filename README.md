@@ -30,12 +30,14 @@ Every outbound path is behind one door: a script that sends (mail, chat, calenda
 
 ## Requirements
 
-- A [Prism](https://github.com/omniharmonic/prism) server (its `docs/onboarding.md`), with the Omni module turned on (`OMNI_ENABLED=true`, see Prism's `docs/omni-module.md`).
+- A [Prism](https://github.com/omniharmonic/prism) server (its `docs/onboarding.md`), set up and reachable. Its `prism-setup-omni` skill drives everything below, including the two secrets both sides share: run `claude` in the Prism checkout and ask it to *"set up Omni"*.
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed for the same user (default home `~/.hermes`), with its API server platform enabled.
 - Python 3.9+ with PyYAML (`pip install pyyaml pytest`) for the install script and tests.
 - For the app: macOS 26 with Xcode 26 (Swift 6.2), and a Prism checkout for `swift/PrismKit`.
 
 ## Set up the agent
+
+The app is on TestFlight: <https://testflight.apple.com/join/BXNUvYJd>. To let an agent do the steps, use the skill named above; by hand:
 
 ```sh
 cd agent
@@ -46,7 +48,7 @@ python3 hermes/install.py                 # dry run: shows every change
 python3 hermes/install.py --apply         # link + enable the plugins, render SOUL.md, set limits
 ```
 
-Then put the connection settings in Hermes' environment (`~/.hermes/.env`; never commit them):
+Then connect Hermes and Prism. From the Prism checkout, `python3 .claude/skills/prism-setup-omni/link-hermes.py --apply` turns Omni on, makes the two shared secrets and writes both sides (run it without `--apply` first to see what it changes). What it sets on the Hermes side, plus two optional settings, all in `~/.hermes/.env` (never commit them):
 
 | Variable | What |
 |---|---|

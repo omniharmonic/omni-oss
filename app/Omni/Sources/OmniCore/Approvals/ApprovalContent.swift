@@ -133,6 +133,14 @@ public struct ApprovalContent: Equatable, Sendable {
         } else {
             attachments = []
         }
+        // What ties a reply to its email (a note id, mail message ids): still part of what is approved,
+        // one tap away under "Show details", never in the way of who and what.
+        if kind == .emailReply {
+            for (key, label) in [("noteId", "Email note"), ("inReplyTo", "In reply to (message id)"), ("references", "Thread (message ids)")] {
+                seen.insert(key)
+                if let value = object[key], !value.isNull { details.append(Field(key: key, label: label, value: Self.text(value))) }
+            }
+        }
         // Whatever else the payload carries is shown too.
         for key in object.keys.sorted() where !seen.contains(key) {
             let field = Field(key: key, label: key, value: Self.text(object[key] ?? .null))
@@ -159,7 +167,7 @@ public struct ApprovalContent: Equatable, Sendable {
         case .email:
             return Spec(label: "Email", fields: [("to", "To"), ("cc", "Cc"), ("subject", "Subject")], body: "body")
         case .emailReply:
-            return Spec(label: "Reply", fields: [("expectTo", "To"), ("cc", "Cc"), ("noteId", "In reply to")], body: "body")
+            return Spec(label: "Reply", fields: [("expectTo", "To"), ("cc", "Cc"), ("subject", "Subject")], body: "body")
         case .message:
             return Spec(label: "Message", fields: [("roomId", "Room")], body: "body")
         case .calendarRSVP:

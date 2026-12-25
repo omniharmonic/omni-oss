@@ -13,6 +13,9 @@ public final class JobsModel {
     public private(set) var busyJobID: String?
     public private(set) var actionProblem: String?
     public private(set) var creationDefinitelyRejected = false
+    /// The last Run Now the server accepted in this session (accepted is not finished).
+    public private(set) var started: Started?
+    public struct Started: Equatable, Sendable { public let jobID: String; public let at: Date }
 
     private let service: any OmniService
     private let sink: ErrorSink
@@ -68,9 +71,13 @@ public final class JobsModel {
     }
     public func run(_ job: OmniJob) async {
         guard busyJobID == nil else { return }
-        busyJobID = job.id; actionProblem = nil
+        busyJobID = job.id; actionProblem = nil; started = nil
         defer { busyJobID = nil }
-        do { _ = try await service.job(job.id, .run); await refresh() }
+        do {
+            _ = try await service.job(job.id, .run)
+            started = Started(jobID: job.id, at: .now)
+            await refresh()
+        }
         catch { actionProblem = sink.describe(error); await refresh() }
     }
 
@@ -114,6 +121,27 @@ public enum JobPresentation {
             if let text = schedule[key]?.stringValue, !text.isEmpty { return cronInWords(text) ?? text }
         }
         return schedule.canonicalJSON
+    }
+
+    /// The schedule with the zone its time is in, named only when it is not this device's: a cron line's
+    /// hour is the server's, and "7:00 AM" beside a next run at 9:00 AM reads as a mistake.
+    public static func scheduleWithZone(_ job: OmniJob, timeZone: TimeZone = .current) -> String? {
+        guard let words = schedule(job) else { return nil }
+        return clockDiffers(job, timeZone: timeZone) ? "\(words) (server time)" : words
+    }
+    /// Does the next run fall at another time of day here than the cron line says?
+    static func clockDiffers(_ job: OmniJob, timeZone: TimeZone) -> Bool {
+        guard let raw = job.schedule, let next = date(job.nextRunAt) else { return false }
+        let lines = [raw.stringValue] + ["display", "expr", "expression", "cron", "value"].map { raw[$0]?.stringValue }
+        for case let line? in lines where cronInWords(line) != nil {
+            let f = line.split(separator: " ").compactMap { Int($0) }
+            guard f.count >= 2, let minute = f.first, let hour = f.dropFirst().first,
+                  line.split(separator: " ").prefix(2).allSatisfy({ Int($0) != nil }) else { return false }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            return calendar.component(.hour, from: next) != hour || calendar.component(.minute, from: next) != minute
+        }
+        return false
     }
 
     /// The common five-field cron lines in words ("0 7 * * *" → "Every day at 7:00 AM").

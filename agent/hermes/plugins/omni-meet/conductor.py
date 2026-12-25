@@ -257,6 +257,8 @@ class Conductor:
 
     def _step(self, now: float) -> None:
         meetings = store.load()
+        if not meetings:
+            return   # nothing to attend: the Meet add-on may not even be installed
         status = meetbot.status()
         live = [k for k, m in meetings.items() if m.get("status") in ("joining", "joined")]
         for key in live:

@@ -263,6 +263,98 @@ class Bot(unittest.TestCase):
         self.assertIn("MODE transcribe", out.stdout, out.stderr)
 
 
+    # Hermes 1.0 moved Google Meet out of core (plugins/google_meet) into the catalog plugin "google-meet",
+    # installed under $HERMES_HOME/plugins/google-meet and not importable by name: its own bot bootstrap mounts
+    # that folder as the package "google_meet_plugin". omni-meet does the same.
+
+    def _catalog(self, home: Path, pm_src: str = "") -> Path:
+        d = home / "plugins" / "google-meet"
+        (d / "realtime").mkdir(parents=True)
+        (d / "__init__.py").write_text("raise AssertionError('the plugin entry point is never run')\n")
+        (d / "_jsonfile.py").write_text("MARK = 'relative imports work'\n")
+        (d / "process_manager.py").write_text(pm_src or (
+            "import subprocess, sys\n"
+            "from ._jsonfile import MARK\n"
+            "_BOT_BOOTSTRAP = \"runpy.run_module('google_meet_plugin.meet_bot', run_name='__main__')\"\n"
+            "def _bot_argv():\n"
+            "    return [sys.executable, '-P', '-c', _BOT_BOOTSTRAP, 'DIR']\n"
+            "def start(url, **kw):\n"
+            "    return subprocess.Popen(_bot_argv())\n"
+            "def stop(*, reason='requested'):\n    return {}\n"
+            "def status():\n    return {}\n"))
+        (d / "tools.py").write_text("def check_meet_requirements():\n    return True\n")
+        (d / "cli.py").write_text("from pathlib import Path\n"
+                                  "def _auth_state_path():\n    return Path('/fiction/meetings/auth.json')\n")
+        (d / "realtime" / "__init__.py").write_text("")
+        return d
+
+    def _fresh(self):
+        for n in [n for n in sys.modules if n == "google_meet_plugin" or n.startswith("google_meet_plugin.")]:
+            del sys.modules[n]
+        meetbot._pm = None
+
+    def test_spawn_of_the_catalog_plugin_is_rewritten_only_for_our_join(self):
+        argv = ["/py", "-P", "-c", "import runpy; runpy.run_module('google_meet_plugin.meet_bot')", "/home/plugins/google-meet"]
+        self.assertEqual(meetbot.rewrite_argv(argv), argv)
+        tok = meetbot._OURS.set(True)
+        try:
+            self.assertEqual(meetbot.rewrite_argv(argv), ["/py", "-P", meetbot.LAUNCHER, "/home/plugins/google-meet"])
+            other = ["/py", "-c", "print('google_meet_plugin.meet_bot')"]           # too short: not the bot's shape
+            self.assertEqual(meetbot.rewrite_argv(other), other)
+        finally:
+            meetbot._OURS.reset(tok)
+
+    def test_the_catalog_plugin_is_used_when_core_has_no_google_meet(self):
+        home = Path(tempfile.mkdtemp())
+        d = self._catalog(home)
+        self._fresh()
+        try:
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                self.assertEqual(meetbot.catalog_dir(), d)
+                mod = meetbot.google_meet("process_manager")
+                self.assertEqual(mod.__name__, "google_meet_plugin.process_manager")
+                self.assertEqual(mod.MARK, "relative imports work")
+                self.assertEqual(meetbot.check(), [])
+                self.assertEqual(meetbot.auth_state_path(), Path("/fiction/meetings/auth.json"))
+                self.assertIsInstance(meetbot.pm().subprocess, meetbot._SubprocessProxy)
+        finally:
+            self._fresh()
+
+    def test_check_says_when_google_meet_is_nowhere(self):
+        home = Path(tempfile.mkdtemp())
+        self._fresh()
+        try:
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                problems = meetbot.check()
+            self.assertEqual(len(problems), 1)
+            self.assertIn("google-meet", problems[0])
+            self.assertIn("hermes plugins install google-meet", problems[0])
+        finally:
+            self._fresh()
+
+    def test_check_refuses_a_catalog_plugin_that_starts_its_bot_differently(self):
+        home = Path(tempfile.mkdtemp())
+        self._catalog(home, pm_src="import subprocess\n"
+                                   "def start(url, **kw):\n    return subprocess.run(['meet'])\n"
+                                   "def stop(*, reason='x'):\n    return {}\n"
+                                   "def status():\n    return {}\n")
+        self._fresh()
+        try:
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                self.assertIn("google_meet changed how it starts the bot", meetbot.check())
+        finally:
+            self._fresh()
+
+    def test_launcher_mounts_the_catalog_plugin_it_is_given(self):
+        self.assertEqual(meetbot.CATALOG_PACKAGE, bot_launcher.CATALOG_PACKAGE)
+        d = self._catalog(Path(tempfile.mkdtemp()))
+        (d / "meet_bot.py").write_text("import os\nprint('MODE', os.environ.get('HERMES_MEET_MODE'), __name__, __package__)\n")
+        env = dict(os.environ, HERMES_MEET_MODE="realtime")
+        out = subprocess.run([sys.executable, str(PLUGIN / "bot_launcher.py"), str(d)],   # (-P is 3.11+; Hermes passes it)
+                             capture_output=True, text=True, env=env)
+        # realtime/openai_client.py is missing in this fake, so the voice patch fails: listen-only, as before.
+        self.assertIn("MODE transcribe __main__ google_meet_plugin", out.stdout, out.stderr)
+
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
 class Voice(unittest.TestCase):
     def test_tone_becomes_24k_mono_pcm_appended_to_the_bot_speaker(self):

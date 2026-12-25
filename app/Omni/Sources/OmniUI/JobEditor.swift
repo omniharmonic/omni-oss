@@ -66,9 +66,20 @@ struct JobEditor: View {
                 if let job {
                     Section {
                         if job.canRun == true || (!scriptJob && job.canRun == nil) {
-                            Button("Run Now") { Task { await model.run(job) } }
-                                .disabled(model.busyJobID != nil)
-                            Text("Run Now dispatches a background run; it does not confirm completion.").font(.caption).foregroundStyle(Color.quietText)
+                            Button { Task { await model.run(job) } } label: {
+                                HStack(spacing: 8) {
+                                    Text(model.busyJobID == job.id ? "Starting…" : "Run Now")
+                                    if model.busyJobID == job.id { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                                }
+                            }
+                            .disabled(model.busyJobID != nil)
+                            if let started = model.started, started.jobID == job.id {
+                                Label("Started at \(started.at.formatted(date: .omitted, time: .shortened)). It runs in the background.", systemImage: "checkmark.circle")
+                                    .font(.callout)
+                                    .accessibilityIdentifier("job.started")
+                            } else {
+                                Text("Starts a run in the background now, as well as on schedule.").font(.caption).foregroundStyle(Color.quietText)
+                            }
                         }
                         Button("Delete Schedule", role: .destructive) { confirmDelete = true }
                     }

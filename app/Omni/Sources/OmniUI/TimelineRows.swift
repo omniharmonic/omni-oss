@@ -12,7 +12,7 @@ struct TimelineRow: View {
         switch item {
         case .message(let id, let role, let text, _):
             if role == .user {
-                UserBubble(text: text, attachments: model.attachments(forMessage: id), model: model)
+                UserBubble(text: SentText.shown(text), attachments: model.attachments(forMessage: id), model: model)
             } else if role == .notice {
                 Label(text, systemImage: "arrow.triangle.branch")
                     .font(.callout)
@@ -57,7 +57,13 @@ struct UserBubble: View {
         VStack(alignment: .trailing, spacing: 4) {
             if !attachments.isEmpty, let model { MessageAttachments(uploads: attachments, model: model) }
             // As typed: inline markdown (bold, code, links) is drawn; `#` and `-` stay as written.
-            if !text.isEmpty || attachments.isEmpty {
+            if let task = TaskPrompt.title(in: text) {
+                TaskBubble(title: task, message: text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.omniAccent.opacity(scheme == .dark ? 0.28 : 0.16), in: RoundedRectangle(cornerRadius: Metrics.cornerBubble))
+                    .copyMenu(text)
+            } else if !text.isEmpty || attachments.isEmpty {
                 Text(MarkdownBlocks.inline(text))
                     .textSelection(.enabled)
                     .padding(.horizontal, 12)
@@ -71,8 +77,32 @@ struct UserBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 48)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("You: \(String(MarkdownBlocks.inline(text).characters))\(attachments.isEmpty ? "" : " \(attachments.count == 1 ? "1 attachment" : "\(attachments.count) attachments")")\(caption.map { ". \($0)" } ?? "")")
+        .accessibilityElement(children: TaskPrompt.title(in: text) == nil ? .combine : .contain)
+        .accessibilityLabel(TaskPrompt.title(in: text).map { "You: work on the task \($0)" } ?? "You: \(String(MarkdownBlocks.inline(text).characters))\(attachments.isEmpty ? "" : " \(attachments.count == 1 ? "1 attachment" : "\(attachments.count) attachments")")\(caption.map { ". \($0)" } ?? "")")
+    }
+}
+
+/// "Run with Omni" on a task: the task by name; the exact message sent is under it, closed.
+struct TaskBubble: View {
+    let title: String
+    let message: String
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Work on this task").font(.caption).foregroundStyle(Color.quietText)
+            Text(title).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Button(open ? "Hide Instructions" : "Show Instructions") { open.toggle() }
+                .buttonStyle(.pressable)
+                .font(.caption)
+                .foregroundStyle(.tint)
+                .frame(minHeight: Metrics.control)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("task.instructions")
+            if open {
+                Text(message).font(.caption).foregroundStyle(Color.quietText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 

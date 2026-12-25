@@ -218,7 +218,7 @@ struct ThreadSections: View {
                         #endif
                         .frame(minHeight: Metrics.control).contentShape(Rectangle())
                     }.buttonStyle(.pressable)
-                    .accessibilityLabel("\(section.title), \(section.threads.count) conversations")
+                    .accessibilityLabel("\(section.title), \(section.threads.count) \(section.threads.count == 1 ? "conversation" : "conversations")")
                     .accessibilityHint(isCollapsed(section) ? "Expand history section" : "Collapse history section")
                 }
             }.textCase(nil)
