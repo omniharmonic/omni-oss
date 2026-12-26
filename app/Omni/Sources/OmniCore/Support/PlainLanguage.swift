@@ -127,7 +127,7 @@ public enum PlainLanguage {
     public static func message(for error: ServerOriginError) -> String {
         switch error {
         case .empty: return "Enter the server address."
-        case .notAURL: return "That isn't a web address. It should look like https://prism.example.com."
+        case .notAURL: return "That isn't a web address. It should look like prism.example.com."
         case .invalidHost: return "That address has a host name Omni can't use."
         case .unsupportedScheme: return "The address must start with https://."
         case .insecureScheme: return "Use https://. Plain http:// only works for a server on this device (127.0.0.1)."
@@ -137,14 +137,7 @@ public enum PlainLanguage {
         }
     }
 
-    public static func message(for probe: ServerProbeResult) -> String? {
-        switch probe {
-        case .ready: return nil
-        case .omniOff: return "This server answered, but Omni isn't turned on there."
-        case .unexpected: return "Something answered at that address, but it doesn't look like a Prism Server."
-        case .unreachable: return "Can't reach the server. Check that it's running and that this device is on the right network."
-        }
-    }
+    public static let serverUnreachable = "Can't reach the server. Check the address, that the Mac it runs on is awake, and that this device is online."
 
     public static func signOut(_ result: SignOutResult) -> String {
         switch result {

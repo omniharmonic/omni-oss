@@ -16,8 +16,10 @@ public final class AppModel {
         case needsServer
         /// Looking for the server.
         case connecting
-        /// The server did not answer, or is not an Omni server. `message` says which.
+        /// The server did not answer.
         case unreachable(message: String)
+        /// Something answered, but Omni can't be used with it yet.
+        case serverProblem(ServerProblem)
         /// The server is there; nobody is signed in. `notice` explains how we got here.
         case signedOut(notice: String?)
         /// The browser is open; waiting for the person.
@@ -106,7 +108,7 @@ public final class AppModel {
     /// The person pressed Continue on the server screen.
     public func submitServer() async {
         do {
-            let origin = try ServerOrigin(serverText)
+            let origin = try ServerOrigin(typed: serverText)
             serverError = nil
             if origin != self.origin { tearDown() }
             self.origin = origin
@@ -131,9 +133,20 @@ public final class AppModel {
         phase = .connecting
         let result = await probe.probe(origin)
         guard mine == generation else { return }
-        if let problem = PlainLanguage.message(for: result) {
-            diagnostics?.note("server check: \(Self.word(for: result))", isFailure: true)
-            phase = .unreachable(message: problem)
+        if result != .ready { diagnostics?.note("server check: \(Self.word(for: result))", isFailure: true) }
+        switch result {
+        case .ready: break
+        case .unreachable:
+            phase = .unreachable(message: PlainLanguage.serverUnreachable)
+            return
+        case .unexpected:
+            phase = .serverProblem(.notPrism)
+            return
+        case .tooOld:
+            phase = .serverProblem(.tooOld)
+            return
+        case .omniOff:
+            phase = .serverProblem(.omniOff)
             return
         }
         let envID = environmentID
@@ -215,6 +228,7 @@ public final class AppModel {
         switch probe {
         case .ready: return "ready"
         case .omniOff: return "the server answered, Omni is off there"
+        case .tooOld: return "the server answered, it is too old for Omni"
         case .unexpected(let status): return "unexpected answer (HTTP \(status))"
         case .unreachable(let why): return "no answer (\(why))"
         }

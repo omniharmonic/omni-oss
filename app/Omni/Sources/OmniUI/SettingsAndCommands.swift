@@ -166,6 +166,7 @@ public struct SettingsView: View {
         case .signedOut: return "Signed out"
         case .connecting: return "Connecting…"
         case .unreachable: return "Can't connect"
+        case .serverProblem: return "Needs setup"
         case .needsServer: return "No server yet"
         }
     }

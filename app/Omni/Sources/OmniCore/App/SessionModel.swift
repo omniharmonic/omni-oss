@@ -67,6 +67,8 @@ public final class SessionModel {
     public let skills: SkillsModel?
     /// Settings → Default Model: the agent's default model, everywhere.
     public let defaultModel: DefaultModelSettings
+    /// Is the agent set up and answering? (nil against a server/fake that cannot say.)
+    public let agent: AgentCheck?
 
     private var navigationGeneration = 0
     private var dispatchedTaskThreads: [String: String] = [:]
@@ -221,6 +223,7 @@ public final class SessionModel {
         self.jobs = JobsModel(service: service, sink: sink)
         self.skills = (service as? any SkillService).map { SkillsModel(service: $0, sink: sink) }
         self.defaultModel = DefaultModelSettings(service: service, sink: sink)
+        self.agent = (service as? any AgentHealthService).map { AgentCheck(service: $0, sink: sink) }
         approvals.threadDidChange = { [weak self] threadID in
             guard let self else { return }
             await self.threads.refresh()
@@ -261,6 +264,12 @@ public final class SessionModel {
     public func start() {
         guard noticeTask == nil else { return }
         noticeTask = Task { [weak self] in await self?.followNotices() }
+        Task { [weak self] in await self?.checkAgent() }
+    }
+
+    /// Ask again whether the agent is there; when it has just come back, read the screen again.
+    public func checkAgent() async {
+        if await agent?.check() == true { await refreshVisible() }
     }
 
     public func stop() {

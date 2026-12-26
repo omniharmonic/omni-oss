@@ -232,6 +232,22 @@ struct Walk {
         let off = model(probe: .omniOff, signedIn: false)
         await off.start()
         try await draw("server-without-omni", RootView(app: off, connectsNativeNotifications: false))
+        let old = model(probe: .tooOld, signedIn: false)
+        await old.start()
+        try await draw("server-too-old", RootView(app: old, connectsNativeNotifications: false))
+        let other = model(probe: .unexpected(status: 200), signedIn: false)
+        await other.start()
+        try await draw("server-not-prism", RootView(app: other, connectsNativeNotifications: false))
+        try await draw("get-prism-server", size: CGSize(width: 440, height: 520), GetServerSheet())
+        for (name, state) in [("agent-not-set-up", AgentState.notSetUp), ("not-the-owner", .notOwner), ("agent-banner", .unreachable)] {
+            let service = AgentSampleService(state)
+            let app = model(service: service)
+            await app.start()
+            await app.session?.checkAgent()
+            guard let session = app.session else { return XCTFail("the sample did not sign in") }
+            try await draw(name, SampleWindow(session: session).modifier(AgentNotice(app: app, session: session)))
+            session.stop()
+        }
 
         // Nothing yet.
         let empty = SampleService()

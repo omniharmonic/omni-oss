@@ -37,6 +37,8 @@ public struct RootView: View {
                             .accessibilityLabel("Server address: \(origin.value)")
                     }
                 }
+            case .serverProblem(let problem):
+                ServerProblemView(app: app, problem: problem)
             case .signedOut(let notice):
                 SignInView(app: app, notice: notice)
             case .signingIn:
@@ -167,6 +169,7 @@ struct StatusScreen<Actions: View>: View {
 struct ServerSetupView: View {
     @Bindable var app: AppModel
     @FocusState private var focused: Bool
+    @State private var showingHelp = false
 
     var body: some View {
         StatusScreen(symbol: "leaf", title: "Welcome to Omni", message: "Enter the address of your Prism Server. Omni talks only to that server.") {
@@ -192,7 +195,15 @@ struct ServerSetupView: View {
                 .keyboardShortcut(.defaultAction)
                 .prominentButton()
                 .accessibilityHint("Checks the server and goes to sign-in")
+            Button("I don't have a Prism server yet") {
+                focused = false
+                showingHelp = true
+            }
+            .buttonStyle(.borderless)
+            .frame(minHeight: Metrics.control)
+            .accessibilityHint("Shows what Omni needs and how to get it")
         }
+        .sheet(isPresented: $showingHelp) { GetServerSheet() }
         .onAppear { focused = true }
     }
 }

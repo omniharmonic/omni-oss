@@ -62,8 +62,11 @@ public struct DeviceSessionAuth: SessionAuth {
     }
 }
 
-/// A credential-free look at `GET /api/omni/version`: an Omni server answers 401 to a
-/// stranger, a Prism Server with Omni off answers 404.
+/// A credential-free look at `GET /api/omni/version`. An Omni server answers a stranger 401,
+/// whatever its release: that is enough. Anything else asks who the address is
+/// (`PrismServerIdentifier`). A server without the Omni routes refuses the path (403); one with
+/// Omni off answers 404, and so did releases from before Omni could be set up, so there — and
+/// only there — the release number decides which it is.
 public struct LiveServerProbe: ServerProbe {
     private let session: URLSession
 
@@ -77,13 +80,25 @@ public struct LiveServerProbe: ServerProbe {
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            let (_, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable("no answer") }
-            switch http.statusCode {
-            case 200, 401: return .ready
-            case 404: return .omniOff
-            case 500...599: return .unreachable("HTTP \(http.statusCode)")
-            default: return .unexpected(status: http.statusCode)
+            let status = http.statusCode
+            if (500...599).contains(status) { return .unreachable("HTTP \(status)") }
+            let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if status == 401, answer?["error"] is String { return .ready }
+            if status == 200, answer?["api"] is NSNumber { return .ready }
+            switch await PrismServerIdentifier(session: session).identify(origin) {
+            case .unreachable(let why): return .unreachable(why)
+            case .other: return .unexpected(status: status)
+            case .prism(let version):
+                switch status {
+                case 401: return .ready
+                case 403: return .tooOld
+                case 404:
+                    guard let version else { return .tooOld }
+                    return PrismServerIdentifier.isVersion(version, olderThan: SetupGuide.minimumServerVersion) == true ? .tooOld : .omniOff
+                default: return .unexpected(status: status)
+                }
             }
         } catch {
             return .unreachable(prismSanitizedReason(error))

@@ -275,6 +275,13 @@ final class NudgingSampleService: SampleService, NudgeService, @unchecked Sendab
     func startNudge(_ id: String, action: NudgeStart, key: IdempotencyKey) async throws -> NudgeStarted { throw PrismError.invalidRequest("sample") }
 }
 
+/// The sample gateway whose agent is in one given state.
+final class AgentSampleService: SampleService, AgentHealthService, @unchecked Sendable {
+    let agent: AgentState
+    init(_ agent: AgentState) { self.agent = agent }
+    func agentState() async throws -> AgentState { agent }
+}
+
 struct SampleAuth: SessionAuth {
     let hasToken: Bool
     func signIn(label: String) async throws { try await Task.sleep(for: .seconds(3600)) }

@@ -84,7 +84,7 @@ public protocol NativePushService: Sendable {
 }
 
 /// `OmniClient` behind ``OmniService``.
-public struct LiveOmniService: OmniService, NativePushService {
+public struct LiveOmniService: OmniService, NativePushService, AgentHealthService {
     public let client: OmniClient
 
     public init(client: OmniClient) {
@@ -93,6 +93,20 @@ public struct LiveOmniService: OmniService, NativePushService {
 
     public func registerPush(token: String, environment: String, preview: String?) async throws -> Bool { try await client.registerPush(token: token, environment: environment, preview: preview) }
     public func unregisterPush() async throws { try await client.unregisterPush() }
+
+    public func agentState() async throws -> AgentState {
+        struct Health: Decodable { let hermes: String }
+        do {
+            let health: Health = try await client.transport.send(.get("/api/omni/health"))
+            return AgentState(hermes: health.hermes)
+        } catch let error as PrismError where error.httpStatus == 403 && error.serverCode == "forbidden" {
+            return .notOwner
+        } catch let error as PrismError where error.httpStatus == 404 {
+            // Omni is off only when nothing of it answers, not when this one route is missing.
+            do { _ = try await client.version() } catch let error as PrismError where error.httpStatus == 404 { return .omniOff }
+            return .ready
+        }
+    }
 
     public func threads(states: [ThreadState], search: String?, includeArchived: Bool) async throws -> ThreadList {
         try await client.threads(states: states, search: search, includeArchived: includeArchived)
@@ -152,6 +166,8 @@ public enum ServerProbeResult: Sendable, Equatable {
     case ready
     /// It answered, but Omni is off there (every `/api/omni/*` route is a 404).
     case omniOff
+    /// A Prism Server from before Omni.
+    case tooOld
     /// It answered something that is not a Prism Server's answer.
     case unexpected(status: Int)
     /// No answer at all.

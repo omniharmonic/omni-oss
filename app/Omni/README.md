@@ -51,6 +51,11 @@ keeps its sign-in there (see "Decisions" below).
 
 ## What it does today
 
+- **First run in any order**: "I don't have a Prism server yet" on the welcome screen says what
+  is needed and links to the download. An address that answers but can't be used gets its own
+  screen (not a Prism Server / too old / Omni not set up). After sign-in, `GET /api/omni/health`
+  decides whether the agent needs setting up (whole screen) or is only not answering (banner).
+  Wording lives in `OmniCore/Support/SetupGuide.swift`.
 - **Server and sign-in.** First-run server address (validated; the dev gateway is the
   default in Debug builds only, empty in Release), a credential-free check that it is an
   Omni server, device sign-in through the system browser (loopback redirect on the Mac,

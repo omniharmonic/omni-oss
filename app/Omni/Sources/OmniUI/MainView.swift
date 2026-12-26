@@ -13,6 +13,10 @@ struct MainView: View {
     #endif
 
     var body: some View {
+        content.modifier(AgentNotice(app: app, session: session))
+    }
+
+    @ViewBuilder private var content: some View {
         #if os(macOS)
         SplitMainView(app: app, session: session)
             .modifier(NotificationNavigationReady(session: session))

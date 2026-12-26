@@ -36,7 +36,7 @@ final class AppModelTests: XCTestCase {
         let app = make()
         for (text, message) in [
             ("", "Enter the server address."),
-            ("prism.example.com", "That isn't a web address. It should look like https://prism.example.com."),
+            ("myserver", "That isn't a web address. It should look like prism.example.com."),
             ("http://prism.example.com", "Use https://. Plain http:// only works for a server on this device (127.0.0.1)."),
             ("https://prism.example.com/app", "Use just the server's address, with nothing after the host name."),
             ("http://127.0.0.1:1940", "That port is the vault, not the Prism Server."),
@@ -67,20 +67,25 @@ final class AppModelTests: XCTestCase {
         let app = make()
         app.serverText = "http://127.0.0.1:8797"
         await app.submitServer()
-        XCTAssertEqual(app.phase, .unreachable(message: "Can't reach the server. Check that it's running and that this device is on the right network."))
+        XCTAssertEqual(app.phase, .unreachable(message: PlainLanguage.serverUnreachable))
         XCTAssertEqual(settings.serverURL(), "http://127.0.0.1:8797", "the address is kept for the retry")
         await app.connect()
         XCTAssertEqual(app.phase, .signedOut(notice: nil))
     }
 
-    func testAServerWithOmniOffOrSomethingElseSaysSo() async {
-        probe = FakeProbe(.omniOff, .unexpected(status: 302))
+    func testAServerThatCannotBeUsedYetSaysWhyAndTryAgainFindsItReady() async {
+        probe = FakeProbe(.omniOff, .unexpected(status: 302), .tooOld, .ready)
         let app = make()
         app.serverText = "https://prism.example.com"
         await app.submitServer()
-        XCTAssertEqual(app.phase, .unreachable(message: "This server answered, but Omni isn't turned on there."))
+        XCTAssertEqual(app.phase, .serverProblem(.omniOff))
         await app.connect()
-        XCTAssertEqual(app.phase, .unreachable(message: "Something answered at that address, but it doesn't look like a Prism Server."))
+        XCTAssertEqual(app.phase, .serverProblem(.notPrism))
+        await app.connect()
+        XCTAssertEqual(app.phase, .serverProblem(.tooOld))
+        XCTAssertEqual(environmentsMade, 0, "no sign-in is offered to a server that can't be used")
+        await app.connect()
+        XCTAssertEqual(app.phase, .signedOut(notice: nil))
     }
 
     func testSignInOpensASession() async {
