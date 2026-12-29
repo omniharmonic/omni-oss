@@ -6,9 +6,17 @@ Every few seconds it reads the grants (store.py) and the bot's status, and:
   microphone) unless speaking was approved, in which case with Omni's voice path;
 * rejoins with or without a voice when speaking is approved or revoked mid-meeting;
 * when the owner's settled caption names Omni and speaking is approved, asks a full Omni turn
-  (assistant.py) what to answer, passes the answer through the speech checks (and, with others in the
-  call, a tool-less privacy review), and only then speaks it — and sends the owner every line it said,
-  and every line it held back;
+  (assistant.py) what to answer and speaks it in the Omni voice (voice.py: the engine and voice he chose
+  in the Omni app). Alone with him the answer is spoken AS IT IS WRITTEN, passage by passage, each passage
+  checked before it is voiced; with others in the call the whole answer is held until the speech checks
+  and the tool-less privacy review have passed, and only then spoken. Either way he is sent every line
+  it said and every line it held back, and a content-free timing line is kept per exchange;
+* stops talking when he says "stop" (or "hold on", "Omni, wait" …) while it is speaking;
+* reads the meeting chat (chat.py) and, when the owner's chat message names Omni and chat replies are
+  approved for that meeting, answers the same way but typed into the chat — with the "others are
+  present" checks unless the chat is his alone (chat_is_private: only he and Omni in the call, and nobody
+  else on the invite). Without that approval it only reads, and tells the owner once that chat replies
+  are not switched on;
 * leaves at the scheduled end (plus a grace period), when the bot exits, or when Omni has been alone in
   the call for two minutes, and tells the owner;
 * has the Minutes app record every meeting it is in (minutes.py; ``OMNI_MEET_MINUTES=off`` turns every
@@ -37,12 +45,34 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import assistant, gcal, hooks, meetbot, minutes, rules, speakers, speech, store
+from . import assistant, chat, gcal, hooks, meetbot, minutes, passages, rules, speakers, speech, store, voice
 
 logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[3]
 TICK_SECONDS = 3.0
+#: While Omni is in (or joining) a call the loop runs this often: every second of tick is a second
+#: before it starts to answer (half of it, on average).
+FAST_TICK_SECONDS = 0.5
+#: ``OMNI_MEET_EARLY_ACK=off`` keeps the fixed "One moment." for turns that are slow in fact (a tool
+#: started, or nothing said after assistant.ACK_AFTER_S) instead of also saying it at once for a request
+#: that plainly needs a lookup.
+EARLY_ACK_ENV = "OMNI_MEET_EARLY_ACK"
+#: ``OMNI_MEET_STREAM=off`` goes back to answering in one piece (the whole answer, then the speech).
+STREAM_ENV = "OMNI_MEET_STREAM"
+TIMING_FILE = "omni-timing.jsonl"
+
+
+def streaming_enabled(env=None) -> bool:
+    return (os.environ if env is None else env).get(STREAM_ENV, "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def early_ack_enabled(env=None) -> bool:
+    return (os.environ if env is None else env).get(EARLY_ACK_ENV, "").strip().lower() not in ("off", "0", "false", "no")
+
+
+# The fixed lines are the same every time: their audio is made once per voice and played from memory.
+speech.register_fixed(assistant.ACKS + assistant.DEFLECTIONS + assistant.TIMEOUT_LINES)
 
 
 # ── side effects, each replaceable in tests ─────────────────────────────────
@@ -73,8 +103,90 @@ def say(meeting_dir: str, text: str) -> float:
     return speech.say(Path(meeting_dir), text)
 
 
+def post_chat(meeting_dir: str, text: str) -> None:
+    chat.post(meeting_dir, text)
+
+
 def ask_omni(prompt: str, session: str) -> Optional[str]:
     return assistant.ask_omni(prompt, session)
+
+
+def stream_omni(prompt: str, session: str, on_text, on_pause=None) -> Optional[str]:
+    return assistant.stream_omni(prompt, session, on_text, on_pause)
+
+
+def open_speaker(meeting_dir: str, gate):
+    """The Omni voice for one answer, its audio path already open. Reads the owner's voice setting now."""
+    sp = speech.Speaker(Path(meeting_dir), voice.plan(), gate)
+    sp.start()
+    return sp
+
+
+def warm_voice() -> int:
+    """Make the fixed acknowledgements' audio in the owner's current Omni voice ahead of time, so the
+    first "One moment." plays from memory. Runs off the loop thread; never raises."""
+    try:
+        return speech.warm(voice.plan(), assistant.ACKS)
+    except Exception:  # noqa: BLE001
+        logger.debug("omni-meet: could not warm the voice", exc_info=True)
+        return 0
+
+
+PROPOSE_PATH = "/api/omni/hooks/propose"
+
+
+def propose_action(title: str, reaches: str, steps: str, grants: List[str], summary: str,
+                   expires_in: int = 3 * 3600) -> Optional[str]:
+    """Put an ACTION in the owner's "Needs you" in the Omni app (the same loopback hook as
+    scripts/omni_propose.py, with the gateway's own service token). Nothing happens until he approves
+    it on his device; then Prism runs exactly ``steps`` with ``grants``. Returns the approval id, or
+    None when it could not be proposed."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("omni_meet_omni_propose", str(REPO / "scripts/omni_propose.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        payload = mod.action_payload({"title": title, "reaches": reaches, "steps": steps, "grants": list(grants)})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("omni-meet: could not prepare the proposal (%s)", type(exc).__name__)
+        return None
+    status, body = hooks.call("POST", PROPOSE_PATH, {"kind": "action", "payload": payload, "summary": summary[:300],
+                                                     "expiresInSec": max(60, min(7 * 86400, int(expires_in)))},
+                              hooks.POST_TIMEOUT_S)
+    if status == 201 and isinstance(body, dict) and isinstance(body.get("id"), str):
+        return body["id"]
+    return None
+
+
+#: The bot rewrites omni-live.json about once a second; older than this it says nothing about now.
+LIVE_FRESH_S = 3.5
+#: The bot writes it just before it drains the caption queue into the transcript: a snapshot younger
+#: than this may be ahead of the transcript, so it is not trusted yet.
+LIVE_SETTLED_S = 0.2
+
+
+def live_captions(meeting_dir: Optional[str], now: Optional[float] = None) -> Optional[Dict[str, Tuple[float, bool]]]:
+    """Who is talking right now, from the bot: lower-cased speaker name → (seconds their captions have
+    been still, whether some of their words are not in the transcript yet). None when there is no fresh
+    signal (then rules.SETTLE_SECONDS decides, as before)."""
+    if not meeting_dir:
+        return None
+    try:
+        data = json.loads((Path(meeting_dir) / "omni-live.json").read_text())
+        at, speakers_ = float(data["at"]), data["speakers"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    age = (time.time() if now is None else now) - at
+    if not isinstance(speakers_, dict) or age > LIVE_FRESH_S or age < -1:
+        return None
+    out: Dict[str, Tuple[float, bool]] = {}
+    for name, v in speakers_.items():
+        try:
+            out[str(name).strip().lower()] = (float(v["idle_ms"]) / 1000.0 + max(0.0, age),
+                                              bool(v.get("unsent")) or age < LIVE_SETTLED_S)
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
 
 
 #: The bot's caption keeper writes the participant count here every few seconds (bot_launcher).
@@ -101,6 +213,28 @@ def presence(meeting_dir: Optional[str], now: Optional[float] = None) -> Optiona
 def is_solo(meeting_dir: Optional[str]) -> bool:
     """Only the owner and Omni: exactly two people, known and fresh. Unknown counts as NOT solo."""
     return presence(meeting_dir) == 2
+
+
+def chat_is_private(m: Dict[str, Any]) -> bool:
+    """Whether this meeting's chat is the owner's alone right now, so a typed answer may be as full as a
+    spoken one alone with him (owner decision 2026-12-09: "it should be able to answer questions from the
+    vault"). Two things must hold:
+
+    * only the owner and Omni are in the call (is_solo: a known, fresh count of exactly two);
+    * the calendar invite names nobody else — with Meet's continuous chat every invitee can read the
+      meeting chat, also before joining and after the call. A meeting without a guest list on its record
+      (attended by URL, not from his calendar) is never private: who can read its chat is unknown.
+
+    Honest limit, as for voice: the second person in the call is assumed to be the owner (the chat sender
+    name is a display name). Whether someone who joins later, uninvited, can scroll back to earlier chat
+    messages has not been checked against a live call."""
+    guests = m.get("attendees")
+    if not isinstance(guests, list):
+        return False
+    allowed = rules.OWNER_EMAILS | {rules.AGENT_EMAIL}
+    if any(str(g or "").strip().lower() not in allowed for g in guests):
+        return False
+    return is_solo(m.get("out_dir"))
 
 
 def alone(meeting_dir: Optional[str]) -> bool:
@@ -153,14 +287,27 @@ def recording_plan(enabled: bool, st: Optional[Dict[str, Any]], err: Optional[mi
     return True, None
 
 
+def _owner() -> Dict[str, Any]:
+    """the owner as the speaker code takes him: his names ("Alex Morgan" first), primary address and
+    every address that is him."""
+    return {"names": assistant.owner_names(), "email": gcal.OWNER_EMAIL, "emails": sorted(rules.OWNER_EMAILS)}
+
+
 def _attendees(m: Dict[str, Any]) -> List[Dict[str, str]]:
+    """The invitees as Minutes takes them. The owner's own addresses always carry his name: a calendar
+    gives none for the calendar's own account, and Minutes would otherwise make one from the address
+    ("Synergy") and keep it on his person record."""
     out = []
     names = m.get("attendee_names") if isinstance(m.get("attendee_names"), dict) else {}
+    owner_name = assistant.owner_names()[0]
     for a in m.get("attendees") or []:
         if isinstance(a, str) and a and a != rules.AGENT_EMAIL:
             out.append(dict({"email": a}, **({"name": str(names[a])} if names.get(a) else {})))
         elif isinstance(a, dict) and (a.get("email") or a.get("name")) and a.get("email") != rules.AGENT_EMAIL:
             out.append({k: str(a[k]) for k in ("name", "email") if a.get(k)})
+    for a in out:
+        if str(a.get("email") or "").strip().lower() in rules.OWNER_EMAILS:
+            a["name"] = owner_name
     return out
 
 
@@ -171,6 +318,12 @@ def local_seconds(ts: Optional[float] = None) -> int:
 
 def _title(m: Dict[str, Any]) -> str:
     return m.get("title") or m.get("code") or "the meeting"
+
+
+def review_notice(title: str, review_id: str) -> str:
+    """The line the owner gets when a speaker review needs him: the meeting's title and the link only."""
+    return ("Speakers are waiting to be confirmed for %s: omni://speakers/%s (also at the top of Needs you "
+            "in the Omni app)." % (title, review_id))
 
 
 def _when(ts: Any) -> str:
@@ -242,6 +395,9 @@ class Conductor:
         self.own_names = [rules.GUEST_NAME] + extra + list(own_names or [])
         self._worker: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._live = False
+        #: The answer being spoken right now: {"key", "stop" (Event), "after" (caption index), "speaker"}.
+        self._speaking: Optional[Dict[str, Any]] = None
 
     # Public for tests: one pass, at time `now`.
     def tick(self, now: Optional[float] = None) -> None:
@@ -261,6 +417,7 @@ class Conductor:
             return   # nothing to attend: the Meet add-on may not even be installed
         status = meetbot.status()
         live = [k for k, m in meetings.items() if m.get("status") in ("joining", "joined")]
+        self._live = bool(live)
         for key in live:
             self._tend(key, meetings[key], status, now)
         for key, m in meetings.items():   # out of the call by any other way (e.g. attendance cancelled by a tool)
@@ -311,6 +468,9 @@ class Conductor:
             store.update(m["key"], lambda r: dict(r, status="failed", rejoining=False, error=str(res.get("error"))[:300]))
             notify("Omni could not join %s: %s" % (_title(m), str(res.get("error"))[:200]))
             return
+        if not m.get("rejoining"):
+            chat.reset(res.get("out_dir"))
+            store.update(m["key"], lambda r: dict(r, last_chat_index=-1))
         store.update(m["key"], lambda r: dict(r, status="joining", mode=mode, out_dir=res.get("out_dir"),
                                                joined_at=now, last_address_index=-1, solo_since=None, rejoining=False,
                                                recording=continuing, recording_planned=unmute, recording_blocked=why,
@@ -502,7 +662,9 @@ class Conductor:
         if not mine:
             reason = rules.exit_reason(m, status, meetbot.signed_in_account() is not None)
             self._minutes_stop(key, now)
-            store.update(key, lambda r: dict(r, status="done", left_at=now, leave_reason=str(reason)[:200]))
+            # The chat grant ends when Omni leaves a call it was in; one that never got in keeps it for a retry.
+            store.update(key, lambda r: dict(r, status="done", chat=bool(r.get("chat")) and m.get("status") != "joined",
+                                             left_at=now, leave_reason=str(reason)[:200]))
             if m.get("status") == "joined":
                 notify(self._summary(store.load().get(key, m), "left %s (%s)" % (_title(m), reason)))
             else:
@@ -511,7 +673,8 @@ class Conductor:
         if not rules.should_be_in(m, now) or m.get("status") == "cancelled":
             meetbot.stop(reason="scheduled end" if m.get("status") != "cancelled" else "attendance cancelled")
             self._minutes_stop(key, now)
-            store.update(key, lambda r: dict(r, status="done" if r.get("status") != "cancelled" else "cancelled", left_at=now))
+            store.update(key, lambda r: dict(r, status="done" if r.get("status") != "cancelled" else "cancelled",
+                                             chat=False, left_at=now))
             notify(self._summary(store.load().get(key, m), "left %s" % _title(m)))
             return
         if rules.wanted_mode(m) != m.get("mode"):
@@ -533,6 +696,13 @@ class Conductor:
                 voice = (" Its voice is on: it answers only when someone addresses it as Omni."
                          if status.get("realtime_ready") else
                          " Its voice could NOT start (%s); it is listening only." % (status.get("error") or "audio bridge unavailable"))
+                if status.get("realtime_ready"):
+                    threading.Thread(target=warm_voice, name="omni-meet-warm", daemon=True).start()
+            if not m.get("chat"):
+                # The approval that gets forgotten (2026-12-08: he tagged @omni twice in a call where only
+                # speaking was approved). Say it at the join, and how it is switched on.
+                voice += (" Chat replies are off here: if you write @omni in the chat, an approval for them "
+                          "appears in the Omni app (Needs you).")
             recording = self._minutes_begin(key, now)
             notify("Omni joined %s.%s%s" % (_title(m), voice, (" " + recording) if recording else ""))
             m = store.load().get(key, m)
@@ -543,6 +713,8 @@ class Conductor:
             m = store.load().get(key, m)
         if m.get("status") == "joined" and m.get("speak") and m.get("mode") == "realtime" and status.get("realtime_ready"):
             self._listen(key, m, now)
+        if m.get("status") == "joined":
+            self._read_chat(key, store.load().get(key, m), now)
 
     def _left_alone(self, key: str, m: Dict[str, Any], now: float) -> bool:
         """Everyone else left: after ALONE_LEAVE_SECONDS alone, leave (and stop recording)."""
@@ -558,15 +730,44 @@ class Conductor:
             return False
         meetbot.stop(reason="everyone left")
         self._minutes_stop(key, now)
-        store.update(key, lambda r: dict(r, status="done", left_at=now, leave_reason="everyone left"))
+        store.update(key, lambda r: dict(r, status="done", chat=False, left_at=now, leave_reason="everyone left"))
         notify(self._summary(store.load().get(key, m), "left %s because everyone else had left" % _title(m)))
         return True
 
-    def _listen(self, key: str, m: Dict[str, Any], now: float) -> None:
-        if self._worker is not None and self._worker.is_alive():
+    def _hear_stop(self, key: str, m: Dict[str, Any], now: float) -> None:
+        """Omni is talking: the owner saying "stop" (rules.is_stop) silences it at once. Only he can."""
+        sp = self._speaking
+        if not sp or sp.get("key") != key or sp["stop"].is_set():
             return
         caps = rules.parse_transcript(meetbot.transcript_text(m.get("out_dir")))
-        found = rules.addressed_utterances(caps, self.own_names, local_seconds(now), int(m.get("last_address_index", -1)))
+        if not getattr(sp["speaker"], "speaking", True):
+            # Nothing has been heard yet: what he says now is the end of his request ("… thanks."), not
+            # an order to stop talking.
+            sp["after"] = caps[-1].index if caps else sp.get("after", -1)
+            return
+        hits = [c for c in rules.stop_requests(caps, self.own_names, int(sp.get("after", -1))) if assistant.is_owner(c.speaker)]
+        if not hits:
+            return
+        sp["stop"].set()
+        try:
+            sp["speaker"].stop("you said stop")
+        except Exception:  # noqa: BLE001
+            logger.exception("omni-meet: could not stop speaking")
+        # The line that stopped it is not a new request ("Omni, stop." names Omni).
+        entries = [{"speaker": c.speaker, "text": c.text[:300], "at": now} for c in hits]
+        store.update(key, lambda r: dict(r, handled=(r.get("handled", []) + entries)[-20:],
+                                         last_address_index=max([int(r.get("last_address_index", -1))] + [c.index for c in hits])))
+
+    def _listen(self, key: str, m: Dict[str, Any], now: float) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            self._hear_stop(key, m, now)
+            return
+        # The live signal first, the transcript second: whoever it shows as finished has all their words
+        # in the transcript read after it.
+        live = live_captions(m.get("out_dir"), now)
+        caps = rules.parse_transcript(meetbot.transcript_text(m.get("out_dir")))
+        found = rules.addressed_utterances(caps, self.own_names, local_seconds(now), int(m.get("last_address_index", -1)),
+                                           live=live)
         said = [r["text"] for r in m.get("spoken", [])]
         found = [u for u in found if not any(_echo(u.text, s) for s in said)]
         # Owner decision 2026-11-13: Omni answers only the owner. Others naming it are noted, never answered.
@@ -589,79 +790,486 @@ class Conductor:
             return
         entry = {"speaker": u.speaker, "text": u.text[:300], "at": now}
         store.update(key, lambda r: dict(r, handled=(r.get("handled", []) + [entry])[-20:]))
-        self._worker = threading.Thread(target=self.reply, args=(key, caps, u), name="omni-meet-reply", daemon=True)
+        waited = (local_seconds(now) - u.seconds) % 86400      # caption written → answer started (whole seconds)
+        self._worker = threading.Thread(target=self.reply, args=(key, caps, u), kwargs={"waited": waited},
+                                        name="omni-meet-reply", daemon=True)
         self._worker.start()
 
-    def reply(self, key: str, caps: List[rules.Caption], u: rules.Caption) -> None:
-        """The owner asked Omni something: a full Omni turn answers, the room decides what may be said."""
+    def _read_chat(self, key: str, m: Dict[str, Any], now: float) -> None:
+        """The meeting chat: tell the owner when the bot cannot use it, and answer his message that names
+        Omni — in the chat, when chat replies are approved for this meeting."""
+        trouble = chat.problem(m.get("out_dir"), now)
+        if trouble and m.get("chat_problem_notified") != trouble:
+            store.update(key, lambda r: dict(r, chat_problem_notified=trouble))
+            notify("Omni cannot use the chat of %s: %s." % (_title(m), trouble))
+        # The bot's self-check (the panel opened, the chat box was found and takes text), kept on the
+        # meeting's record for omni_meet_status — and said out loud when chat replies were approved.
+        ready, why = chat.ready(m.get("out_dir"), now)
+        if ready is not None and (m.get("chat_ready"), m.get("chat_ready_reason")) != (ready, why):
+            store.update(key, lambda r: dict(r, chat_ready=ready, chat_ready_reason=why))
+            if ready is False and m.get("chat") and not trouble and m.get("chat_unready_notified") != why:
+                store.update(key, lambda r: dict(r, chat_unready_notified=why))
+                notify("Omni cannot answer in the chat of %s: %s." % (_title(m), why))
+            m = store.load().get(key, m)
+        if self._worker is not None and self._worker.is_alive():
+            return                       # one answer at a time; the messages wait where they are
+        after = int(m.get("last_chat_index", -1))
+        pending = m.get("chat_pending")
+        if m.get("chat") and isinstance(pending, int) and not isinstance(pending, bool):
+            # Chat replies were switched on after he wrote: his waiting message is read again (the age
+            # limit below still applies, so an approval given much later answers nothing old).
+            after = min(after, pending - 1)
+            store.update(key, lambda r: dict(r, chat_pending=None))
+        messages = [c for c in rules.parse_chat(chat.read(m.get("out_dir"))) if c.index > after]
+        if not messages:
+            return
+        store.update(key, lambda r: dict(r, last_chat_index=max(int(r.get("last_chat_index", -1)), messages[-1].index)))
+        found = rules.addressed_chat(messages, self.own_names)
+        own = chat.own_texts(m.get("out_dir"))
+        found = [c for c in found if not chat.is_own(c.text, own)]   # Omni's own reply, read back under his name
+        if any(not c.speaker for c in found) and not m.get("chat_sender_notified"):
+            store.update(key, lambda r: dict(r, chat_sender_notified=True))
+            notify("Someone named Omni in the chat of %s, but Omni could not read who wrote it, so it did not "
+                   "answer. Its chat reader needs a look." % _title(m))
+        # As with voice (owner decision 2026-11-13): Omni answers only the owner. Others naming it are ignored.
+        found = [c for c in found if assistant.is_owner(c.speaker)]
+        if not found:
+            return
+        if not m.get("chat"):
+            store.update(key, lambda r: dict(r, chat_pending=found[-1].index))
+            if not m.get("chat_off_notified"):
+                store.update(key, lambda r: dict(r, chat_off_notified=True))
+                # Off the loop thread: proposing talks to Prism, and the loop also hears spoken questions.
+                offer = threading.Thread(target=self._offer_chat, args=(key, m, found[-1]), name="omni-meet-offer-chat",
+                                         daemon=True)
+                offer.start()
+                if self.offer_inline:
+                    offer.join(10)
+            return
+        fresh = [c for c in found if now - c.ts <= rules.CHAT_STALE_SECONDS]
+        if not fresh:
+            notify("Omni did not answer your chat message in %s (\"%s\"): it was more than %d minutes old by the "
+                   "time Omni got to it." % (_title(m), found[-1].text[:300], rules.CHAT_STALE_SECONDS // 60))
+            return
+        u = fresh[-1]
+        written = m.get("chat_sent", [])
+        if len(written) >= rules.MAX_REPLIES_PER_MEETING:
+            return
+        if written and now - float(written[-1].get("at", 0)) < rules.MIN_REPLY_GAP_SECONDS:
+            return
+        caps = rules.parse_transcript(meetbot.transcript_text(m.get("out_dir")))
+        self._worker = threading.Thread(target=self.reply, args=(key, caps, u, "chat"), name="omni-meet-chat-reply", daemon=True)
+        self._worker.start()
+
+    def _offer_chat(self, key: str, m: Dict[str, Any], u: Any) -> None:
+        """He wrote to Omni in a chat where chat replies are not approved: put the approval in front of him
+        (an action card in the Omni app, "Needs you") and tell him in words what to tap. Once per meeting.
+        The card does nothing until he approves it on his device; then his waiting message is answered if
+        it is still under rules.CHAT_STALE_SECONDS old, and every later @omni message in this meeting."""
+        title = _title(m)
+        end = float(m.get("end") or 0)
+        approval = propose_action(
+            title="Answer in the chat of %s" % title,
+            reaches="Everyone in that call can read what Omni writes in its chat (only your messages are answered)",
+            steps="omni_meet_allow_chat meeting=%s" % key,
+            grants=["meet.chat"],
+            summary="Let Omni answer your @omni messages in the chat of %s" % title,
+            expires_in=int(max(600, end + rules.LEAVE_GRACE_SECONDS - time.time())) if end else 3 * 3600)
+        if approval:
+            how = ("Approve \"Answer in the chat of %s\" in the Omni app (Needs you) and Omni answers it there%s, "
+                   "and every @omni message after it in this meeting." % (
+                       title, " if it is still under %d minutes old" % (rules.CHAT_STALE_SECONDS // 60)))
+        else:
+            how = ("To switch them on, tell Omni (in the app or here) \"answer in the chat of %s\": it proposes "
+                   "the approval, and you approve it in the Omni app (Needs you)." % title)
+        notify("You wrote to Omni in the chat of %s (\"%s\"), but chat replies are not switched on for this meeting, "
+               "so it did not answer there. %s Spoken questions are not affected." % (title, u.text[:200], how))
+
+    @staticmethod
+    def _facts(m: Dict[str, Any]) -> str:
+        """assistant.meeting_facts for this meeting, now. Never raises (a fact we cannot read is left out)."""
+        try:
+            rec = m.get("recording")
+            return assistant.meeting_facts(time.time(), m.get("start"), m.get("end"), presence(m.get("out_dir")),
+                                           rec if isinstance(rec, bool) else None, True, str(REPO))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def reply(self, key: str, caps: List[rules.Caption], u: Any, via: str = "voice", waited: Optional[float] = None) -> None:
+        """the owner asked Omni something: a full Omni turn answers, the room decides what may be said.
+        ``via`` is where he asked and where the answer goes: ``voice`` (``u`` is his caption, the answer is
+        spoken) or ``chat`` (``u`` is his chat message, the answer is typed into the meeting chat).
+        A spoken answer is streamed (``_reply_stream``) unless ``OMNI_MEET_STREAM=off``."""
+        if via == "voice" and streaming_enabled():
+            try:
+                return self._reply_stream(key, caps, u, waited)
+            finally:
+                self._speaking = None
         m = store.load().get(key) or {}
         out_dir = m.get("out_dir")
-        solo = is_solo(out_dir)
-        said = [r["text"] for r in m.get("spoken", [])]
-        record = {"at": time.time(), "to": u.speaker, "asked": u.text[:300], "solo": solo}
-        prompt = assistant.turn_prompt(_title(m), caps, u.text, solo, said)
+        typed = via == "chat"
+        # The chat can be read by everyone in the call and (continuous chat) by everyone on the invite: a
+        # typed answer gets the "only the owner is here" freedom only when both are just him (2026-12-09;
+        # before, never — and his own vault questions were deflected in a call he was alone in).
+        room = (lambda: chat_is_private(store.load().get(key) or m)) if typed else (lambda: is_solo(out_dir))
+        solo = room()
+        log = "chat_sent" if typed else "spoken"
+        where = ("the chat of %s" if typed else "%s") % _title(m)
+        said = [r["text"] for r in m.get(log, [])]
+        record = {"at": time.time(), "to": u.speaker, "asked": u.text[:300], "solo": solo, "via": via}
+        limit = chat.limit(out_dir)
+        prompt = assistant.turn_prompt(_title(m), caps, u.text, solo, said, medium=via,
+                                       chat=rules.parse_chat(chat.read(out_dir)), chat_limit=limit,
+                                       chat_approved=None if typed else bool(m.get("chat")), meeting=key,
+                                       facts=self._facts(m))
         result: Dict[str, Any] = {}
         worker = threading.Thread(target=lambda: result.update(text=ask_omni(prompt, assistant.session_id(key))),
                                   name="omni-meet-turn", daemon=True)
         worker.start()
         worker.join(assistant.ACK_AFTER_S)
-        if worker.is_alive() and self._may_speak(key):
-            self._speak(out_dir, assistant.pick(assistant.ACKS))       # a long turn: say it is working on it
+        if worker.is_alive() and not typed and self._may(key, via):
+            self._deliver(out_dir, assistant.pick(assistant.ACKS), via)   # a long turn: say it is working on it
         worker.join(assistant.TURN_TIMEOUT_S)
         raw = result.get("text")
         if raw is None:
-            line = assistant.pick(assistant.TIMEOUT_LINES)
-            if self._may_speak(key):
-                self._speak(out_dir, line)
+            if self._may(key, via):
+                self._deliver(out_dir, assistant.pick(assistant.TIMEOUT_LINES), via)
             store.update(key, lambda r: dict(r, held=(r.get("held", []) + [dict(record, text="", why=["no answer from Omni"])])[-50:]))
-            notify("Omni could not answer in %s: \"%s\" (the assistant turn failed or timed out)." % (_title(m), u.text))
+            notify("Omni could not answer in %s: \"%s\" (the assistant turn failed or timed out)." % (where, u.text))
             return
         if raw.strip() == assistant.SILENT:
             store.update(key, lambda r: dict(r, silent=(r.get("silent", []) + [dict(record, reason="not a request")])[-50:]))
             return
-        text = assistant.to_speech(raw, solo)
+        text = assistant.to_chat(raw, limit) if typed else assistant.to_speech(raw, solo)
         problems = assistant.hard_problems(text, solo)
+        if solo and not problems and not room():
+            # Someone joined while the answer was being written: it is checked as for others present.
+            solo = False
+            record["solo"] = False
+            text = text if typed else assistant.to_speech(raw, solo)
+            problems = assistant.hard_problems(text, solo)
         if not problems and not solo:
             verdict = assistant.privacy_verdict(ask_model(
-                "The owner asked: %s\n\nThe assistant is about to say:\n<<<\n%s\n>>>" % (u.text, text),
-                assistant.PRIVACY_SYSTEM, assistant.PRIVACY_SCHEMA))
+                "the owner asked: %s\n\nThe assistant is about to %s:\n<<<\n%s\n>>>" % (u.text, "post" if typed else "say", text),
+                assistant.PRIVACY_SYSTEM_CHAT if typed else assistant.PRIVACY_SYSTEM, assistant.PRIVACY_SCHEMA))
             if verdict:
                 problems = [verdict]
-        if not self._may_speak(key):
-            problems = ["speaking is no longer approved"]
+        if not self._may(key, via):
+            problems = ["chat replies are no longer approved" if typed else "speaking is no longer approved"]
         if problems:
-            avoid = [r.get("text") for r in (store.load().get(key) or {}).get("spoken", [])][-3:]
+            avoid = [r.get("text") for r in (store.load().get(key) or {}).get(log, [])][-3:]
             line = assistant.pick(assistant.DEFLECTIONS, avoid)
-            if self._may_speak(key):
-                self._speak(out_dir, line)
-                store.update(key, lambda r: dict(r, spoken=r.get("spoken", []) + [dict(record, text=line, deflection=True)]))
+            if self._may(key, via) and self._deliver(out_dir, line, via) is not None:
+                store.update(key, lambda r: dict(r, **{log: r.get(log, []) + [dict(record, text=line, deflection=True)]}))
             store.update(key, lambda r: dict(r, held=(r.get("held", []) + [dict(record, text=text, why=problems)])[-50:]))
             notify("Omni held back in %s (you asked: \"%s\") — %s. The full answer:\n%s"
-                   % (_title(m), u.text, "; ".join(problems), raw[:3000]))
+                   % (where, u.text, "; ".join(problems), raw[:3000]))
             return
-        seconds = self._speak(out_dir, text)
+        seconds = self._deliver(out_dir, text, via)
         if seconds is None:
             return
-        store.update(key, lambda r: dict(r, spoken=r.get("spoken", []) + [dict(record, text=text, seconds=round(seconds, 1))]))
-        notify("Omni said in %s (you asked: \"%s\"):\n%s" % (_title(m), u.text, text))
+        sent = dict(record, text=text) if typed else dict(record, text=text, seconds=round(seconds, 1))
+        store.update(key, lambda r: dict(r, **{log: r.get(log, []) + [sent]}))
+        notify("Omni %s %s (you asked: \"%s\"):\n%s" % ("wrote in" if typed else "said in", where, u.text, text))
 
-    def _may_speak(self, key: str) -> bool:
-        current = store.load().get(key) or {}
-        return bool(current.get("speak") and current.get("status") == "joined")
+    # ── a spoken answer, streamed ──
+    def _reply_stream(self, key: str, caps: List[rules.Caption], u: Any, waited: Optional[float] = None) -> None:
+        """Speak the answer while it is being written.
 
-    def _speak(self, out_dir: Optional[str], text: str) -> Optional[float]:
+        What is voiced is never unchecked:
+        * every passage, alone with the owner or not, passes the deterministic checks first (a credential
+          is never said; with others present no contact details or long numbers either), on its own and
+          joined to what was already said;
+        * immediately before a passage is voiced the gate asks again: is speaking still approved, is the
+          room still what the answer was checked for, has he said stop;
+        * with anyone else in the call NOTHING of the answer is voiced until the whole of it has passed
+          the tool-less privacy review (a later sentence can make an earlier one private, and a spoken
+          sentence cannot be taken back). The wait is covered by a short fixed line ("One moment.").
+        When a check or the gate says no, the audio stops at once, nothing further is voiced, and the owner
+        gets what was said, what was not, and why."""
+        m = store.load().get(key) or {}
+        out_dir = m.get("out_dir")
+        solo = is_solo(out_dir)
+        where = _title(m)
+        t0 = time.monotonic()
+        ms = lambda: int((time.monotonic() - t0) * 1000)   # noqa: E731
+        timing: Dict[str, Any] = {"at": round(time.time(), 1), "via": "voice", "solo": solo}
+        if waited is not None:
+            timing["caption_to_start_s"] = round(float(waited), 1)
+        said = [r["text"] for r in m.get("spoken", [])]
+        question = rules.request_text(caps, u, self.own_names)
+        record = {"at": time.time(), "to": u.speaker, "asked": question[:300], "solo": solo, "via": "voice"}
+        # A request that plainly needs a lookup gets its fixed "One moment." at once (its audio is made
+        # ahead, see warm_voice), instead of after seconds of silence; the turn is told it was said.
+        early = early_ack_enabled() and assistant.predicts_tools(question)
+        ack: Optional[str] = assistant.pick(assistant.ACKS) if early else None
+        prompt = assistant.turn_prompt(_title(m), caps, question, solo, said, medium="voice",
+                                       chat=rules.parse_chat(chat.read(out_dir)), chat_approved=bool(m.get("chat")), meeting=key,
+                                       facts=self._facts(m), acked=ack)
+        stop = threading.Event()
+
+        def gate(_text: str) -> Optional[str]:
+            if stop.is_set():
+                return "you said stop"
+            if not self._may(key, "voice"):
+                return "speaking is no longer approved"
+            if solo and not is_solo(out_dir):
+                return "someone else joined the call, and the rest had only been checked for you alone"
+            return None
+
         try:
+            speaker = open_speaker(out_dir, gate)
+        except Exception as exc:  # noqa: BLE001
+            notify("Omni could not speak in %s: %s (you asked: \"%s\")" % (where, exc, question))
+            return
+        self._speaking = {"key": key, "stop": stop, "after": caps[-1].index if caps else -1, "speaker": speaker}
+        limits = getattr(getattr(speaker, "plan", None), "limits", None) or passages.Limits()
+        packer = passages.Packer(limits)
+        budget = assistant.SOLO_MAX_CHARS if solo else assistant.GROUP_MAX_CHARS
+        state: Dict[str, Any] = {"said": "", "why": None, "held": [], "silent": None, "queued": 0, "deflection": None,
+                                 "ack": None}
+        raw_parts: List[str] = []
+        ack_lock = threading.Lock()
+
+        def say_ack(why: str, text: Optional[str] = None) -> None:
+            """The fixed "working on it" line, at most once per answer and only before anything else."""
+            with ack_lock:
+                if state["ack"] or state["queued"] or stop.is_set() or state["silent"] or not self._may(key, "voice"):
+                    return
+                state["ack"] = text or assistant.pick(assistant.ACKS)
+                timing["ack"] = why
+                timing["ack_ms"] = ms()
+            speaker.say(state["ack"], joins=False)
+
+        if ack:
+            say_ack("predicted", ack)
+
+        def voice_one(p: passages.Passage) -> None:
+            text = assistant.to_passage(p.text)
+            if not text:
+                return
+            if state["why"]:
+                state["held"].append(text)
+                return
+            problems = assistant.passage_problems(text, state["said"], solo)
+            if not problems and len(state["said"]) + len(text) > budget:
+                problems = ["longer than Omni says in one answer"]
+            if problems:
+                state["why"] = problems
+                state["held"].append(text)
+                # Nothing more of this answer is voiced; a short fixed line says the rest comes in writing.
+                if self._may(key, "voice") and not stop.is_set():
+                    avoid = [r.get("text") for r in (store.load().get(key) or {}).get("spoken", [])][-3:]
+                    state["deflection"] = assistant.pick(assistant.DEFLECTIONS, avoid)
+                    speaker.say(state["deflection"], joins=False)
+                return
+            state["said"] = (state["said"] + " " + text).strip()
+            with ack_lock:
+                state["queued"] += 1
+            timing.setdefault("first_passage_ms", ms())
+            speaker.say(text, p.joins)
+
+        def on_text(delta: str) -> None:
+            timing.setdefault("first_text_ms", ms())
+            raw_parts.append(delta)
+            if state["silent"] is None:
+                head = "".join(raw_parts).lstrip()
+                if not head or (len(head) < len(assistant.SILENT) and assistant.SILENT.startswith(head)):
+                    return                              # could still be the silence marker
+                state["silent"] = head.startswith(assistant.SILENT)
+                delta = "".join(raw_parts)              # what was held back while deciding
+            if state["silent"] or not solo:
+                return                                  # with others present nothing is voiced before the review
+            for p in packer.feed(delta):
+                voice_one(p)
+
+        def on_pause() -> None:                         # a tool starts: what was written so far is a whole thought
+            timing.setdefault("first_tool_ms", ms())
+            if solo and state["silent"] is False:
+                for p in packer.flush():
+                    voice_one(p)
+            say_ack("tool")                             # nothing said yet and a tool runs: say it is working on it
+
+        result: Dict[str, Any] = {}
+        worker = threading.Thread(target=lambda: result.update(text=stream_omni(prompt, assistant.session_id(key), on_text, on_pause)),
+                                  name="omni-meet-turn", daemon=True)
+        worker.start()
+        worker.join(assistant.ACK_AFTER_S)
+        if worker.is_alive():
+            say_ack("slow")                             # a long turn with nothing said yet: say it is working on it
+        worker.join(assistant.TURN_TIMEOUT_S)
+        raw = None if worker.is_alive() else result.get("text")
+        timing["turn_ms"] = ms()
+        review_problems: List[str] = []
+
+        if raw is None and not state["queued"]:
+            if self._may(key, "voice") and not stop.is_set():
+                speaker.say(assistant.pick(assistant.TIMEOUT_LINES), joins=False)
+            res = speaker.finish()
+            self._timing(key, out_dir, timing, res, t0, outcome="failed")
+            store.update(key, lambda r: dict(r, held=(r.get("held", []) + [dict(record, text="", why=["no answer from Omni"])])[-50:]))
+            notify("Omni could not answer in %s: \"%s\" (the assistant turn failed or timed out)." % (where, question))
+            return
+        if state["silent"] or (raw or "").strip() == assistant.SILENT or (raw is not None and not "".join(raw_parts).strip()):
+            res = speaker.finish()
+            self._timing(key, out_dir, timing, res, t0, outcome="silent")
+            store.update(key, lambda r: dict(r, silent=(r.get("silent", []) + [dict(record, reason="not a request")])[-50:]))
+            return
+        full = "".join(raw_parts)
+        if solo:
+            if state["silent"] is None:                 # so short it could still have been the marker: it was not
+                for p in packer.feed(full):
+                    voice_one(p)
+            for p in packer.flush():
+                voice_one(p)
+        else:
+            # Others are present: the whole answer, checked as a whole, then spoken.
+            text = assistant.to_speech(full.replace(assistant.SILENT, " "), False)
+            review_problems = assistant.hard_problems(text, False)
+            if not review_problems:
+                r0 = ms()
+                verdict = assistant.privacy_verdict(ask_model(
+                    "the owner asked: %s\n\nThe assistant is about to say:\n<<<\n%s\n>>>" % (question, text),
+                    assistant.PRIVACY_SYSTEM, assistant.PRIVACY_SCHEMA))
+                timing["review_ms"] = ms() - r0
+                if verdict:
+                    review_problems = [verdict]
+            if not review_problems and not self._may(key, "voice"):
+                review_problems = ["speaking is no longer approved"]
+            if review_problems:
+                avoid = [r.get("text") for r in (store.load().get(key) or {}).get("spoken", [])][-3:]
+                line = assistant.pick(assistant.DEFLECTIONS, avoid)
+                if self._may(key, "voice") and not stop.is_set():
+                    speaker.say(line, joins=False)
+                res = speaker.finish()
+                self._timing(key, out_dir, timing, res, t0, outcome="held")
+                if line in res.passages:
+                    store.update(key, lambda r: dict(r, spoken=r.get("spoken", []) + [dict(record, text=line, deflection=True)]))
+                store.update(key, lambda r: dict(r, held=(r.get("held", []) + [dict(record, text=text, why=review_problems)])[-50:]))
+                notify("Omni held back in %s (you asked: \"%s\") — %s. The full answer:\n%s"
+                       % (where, question, "; ".join(review_problems), full[:3000]))
+                return
+            group_packer = passages.Packer(limits)
+            for p in group_packer.feed(text) + group_packer.flush():
+                state["said"] = (state["said"] + " " + p.text).strip()
+                state["queued"] += 1
+                timing.setdefault("first_passage_ms", ms())
+                speaker.say(p.text, p.joins)
+
+        res = speaker.finish()
+        fixed = (state["ack"], state["deflection"])
+        voiced = [p for p in res.passages if p not in fixed]
+        text = " ".join(voiced)
+        if state["deflection"] and state["deflection"] in res.passages:
+            store.update(key, lambda r: dict(r, spoken=r.get("spoken", []) + [dict(record, text=state["deflection"], deflection=True)]))
+        why = list(state["why"] or [])
+        if res.stopped:
+            why.append(res.stopped)
+        if res.error:
+            why.append("the voice failed: %s" % res.error)
+        unsaid = [p for p in (res.unspoken + state["held"]) if p not in fixed]
+        if raw is None:
+            why.append("the assistant turn did not finish")
+        self._timing(key, out_dir, timing, res, t0, outcome="said" if text and not why else ("cut" if text else "unspoken"))
+        if text:
+            sent = dict(record, text=text, seconds=round(res.seconds, 1), **({"partial": True} if why or unsaid else {}))
+            store.update(key, lambda r: dict(r, spoken=r.get("spoken", []) + [sent]))
+        self._voice_note(key, m, res)
+        if not text and not why and not unsaid:         # nothing speakable came of it (only markup, say)
+            store.update(key, lambda r: dict(r, silent=(r.get("silent", []) + [dict(record, reason="nothing to say")])[-50:]))
+            return
+        if why or unsaid:
+            store.update(key, lambda r: dict(r, held=(r.get("held", []) + [dict(record, text=" ".join(unsaid), why=why or ["not voiced"])])[-50:]))
+            notify("Omni %s in %s (you asked: \"%s\") — %s.%s%s" % (
+                "stopped speaking" if text else "did not speak", where, question, "; ".join(why or ["part of the answer was not voiced"]),
+                ("\nIt said:\n%s" % text) if text else "",
+                ("\nNot said:\n%s" % (" ".join(unsaid) or full)[:3000]) if (unsaid or not text) else ""))
+            return
+        notify("Omni said in %s (you asked: \"%s\"):\n%s" % (where, question, text))
+
+    def _voice_note(self, key: str, m: Dict[str, Any], res: Any) -> None:
+        """Tell the owner, once per meeting and reason, when the meeting voice was not his chosen one."""
+        plan = getattr(self._speaking.get("speaker") if self._speaking else None, "plan", None)
+        steps = getattr(plan, "steps", None) or []
+        chosen = steps[0].label if steps else None
+        spoke = list(getattr(res, "voices", []) or [])
+        if not spoke:
+            return
+        if getattr(plan, "source", "prism") != "prism":
+            # Prism's voice hook did not answer: the Omni voice setting could not be read at all.
+            note = "%s, because the Omni voice setting could not be read from Prism," % ", ".join(spoke)
+            used = spoke
+        else:
+            used = [v for v in spoke if v != chosen]
+            note = "%s instead of %s" % (", ".join(used), chosen or "the Omni voice")
+        if not used:
+            return
+        if (store.load().get(key) or {}).get("voice_fallback_notified") == note:
+            return
+        store.update(key, lambda r: dict(r, voice_fallback_notified=note))
+        reasons = "; ".join(getattr(res, "fallbacks", [])[:3])
+        notify("Omni spoke with %s in %s%s." % (note, _title(m), (" (%s)" % reasons) if reasons else ""))
+
+    def _timing(self, key: str, out_dir: Optional[str], timing: Dict[str, Any], res: Any, t0: float, outcome: str) -> None:
+        """One content-free line per exchange: where the time went. Kept on the meeting's record (the
+        last 50), appended to ``omni-timing.jsonl`` beside the transcript, and logged."""
+        row = dict(timing, outcome=outcome, total_ms=int((time.monotonic() - t0) * 1000))
+        try:
+            first = getattr(res, "first_audio_at", None)
+            if first is not None:
+                row["first_audio_ms"] = int((first - t0) * 1000)
+            if getattr(res, "first_synth_ms", None) is not None:
+                row["first_synth_ms"] = int(res.first_synth_ms)
+            row.update(speech_s=round(float(getattr(res, "seconds", 0.0) or 0.0), 1),
+                       passages=len(getattr(res, "passages", []) or []),
+                       chars=sum(len(p) for p in (getattr(res, "passages", []) or [])),
+                       voices=list(getattr(res, "voices", []) or []),
+                       fallbacks=len(getattr(res, "fallbacks", []) or []))
+        except Exception:  # noqa: BLE001 — a timing line never costs an answer
+            pass
+        logger.info("omni-meet timing %s", json.dumps(row, sort_keys=True))
+        try:
+            store.update(key, lambda r: dict(r, timings=(r.get("timings", []) + [row])[-50:]) if r else r)
+            if out_dir:
+                with open(Path(out_dir) / TIMING_FILE, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, sort_keys=True) + "\n")
+        except Exception:  # noqa: BLE001
+            logger.debug("omni-meet: could not keep the timing line", exc_info=True)
+
+    def _may(self, key: str, via: str) -> bool:
+        """Whether Omni may answer this way right now: the grant is still there and it is still in the call."""
+        current = store.load().get(key) or {}
+        return bool(current.get("chat" if via == "chat" else "speak") and current.get("status") == "joined")
+
+    def _deliver(self, out_dir: Optional[str], text: str, via: str) -> Optional[float]:
+        """Say it (seconds of speech) or type it into the chat (0.0). None = it did not go out, and
+        the owner has been told — with the words, for a chat message."""
+        try:
+            if via == "chat":
+                post_chat(out_dir, text)
+                return 0.0
             return say(out_dir, text)
         except Exception as exc:  # noqa: BLE001
-            notify("Omni could not speak: %s" % exc)
+            if via == "chat":
+                notify("Omni could not write in the meeting chat: %s. It wanted to write:\n%s" % (exc, text))
+            else:
+                notify("Omni could not speak: %s" % exc)
             return None
 
     def _summary(self, m: Dict[str, Any], head: str) -> str:
         lines = ["Omni %s." % head]
         if m.get("spoken"):
             lines.append("It spoke %d time(s)." % len(m["spoken"]))
+        if m.get("chat_sent"):
+            lines.append("It wrote in the chat %d time(s)." % len(m["chat_sent"]))
         if m.get("held"):
             lines.append("It held back %d reply(ies)." % len(m["held"]))
+        if m.get("chat_ready") is False:
+            lines.append("Its chat was not usable: %s." % (m.get("chat_ready_reason") or "unknown reason"))
+        firsts = [t["first_audio_ms"] for t in m.get("timings", []) if isinstance(t.get("first_audio_ms"), int)]
+        if firsts:
+            lines.append("It started speaking %.1f s after starting to answer (median of %d)."
+                         % (sorted(firsts)[len(firsts) // 2] / 1000.0, len(firsts)))
         if m.get("minutes_meeting_ids"):
             n = len(m["minutes_meeting_ids"])
             lines.append("Minutes recorded it%s." % ("" if n == 1 else " in %d parts" % n))
@@ -681,6 +1289,8 @@ class Conductor:
 
     #: Tests run the planning step inline.
     naming_async = True
+    #: Tests wait for the chat-approval offer (it runs on its own thread).
+    offer_inline = False
 
     def _naming(self, now: float) -> None:
         if not speakers_enabled():
@@ -803,7 +1413,7 @@ class Conductor:
             caps = rules.parse_transcript(meetbot.transcript_text(m.get("out_dir")))
         except Exception:  # noqa: BLE001 — no captions is still a plan (voiceprints, attendees)
             caps = []
-        owner = {"names": assistant.owner_names(), "email": gcal.OWNER_EMAIL}
+        owner = _owner()
         pl = speakers.plan(segs, caps, _attendees(m), owner, self.own_names)
         rows = pl["rows"]
         if not rows:
@@ -822,6 +1432,7 @@ class Conductor:
         """True = named; False = Minutes refused for good (logged); None = try again later."""
         if not guess or not guess.get("name"):
             return False
+        guess = speakers.as_owner(guess, _owner())
         try:
             minutes.assign(mid, cluster_id, guess["name"], guess.get("email"), learn=learn)
             return True
@@ -920,6 +1531,13 @@ class Conductor:
             self._naming_set(key, stage="review", review_id=review["id"], posted_at=now, review_status=body["status"],
                              closed="done" if not asks else None, applied={}, error_since=None, error=None,
                              next_at=now + NAMING_POLL_SECONDS)
+            # A new review that asks him something: one line to his own Telegram, with the link, because
+            # a review only in the app was missed on 2026-12-07. The title and the link only: no names,
+            # no transcript. Nothing when every name was automatic, and never twice for one review. A 200
+            # is the same review posted again after a lost 201, so it counts too; a 409 was already answered.
+            if status in (200, 201) and asks and n.get("review_notified") != review["id"]:
+                self._naming_set(key, review_notified=review["id"])
+                notify(review_notice(_title(m), review["id"]))
             return
         if status == 0 or status == 429 or status >= 500:
             return self._naming_trouble(key, now, "the Omni server did not take the speaker review")
@@ -994,7 +1612,7 @@ class Conductor:
                 self.tick()
             except Exception:  # noqa: BLE001 — never let one bad tick stop the loop
                 logger.exception("omni-meet: tick failed")
-            self._stop.wait(TICK_SECONDS)
+            self._stop.wait(FAST_TICK_SECONDS if self._live else TICK_SECONDS)
 
     def stop(self) -> None:
         self._stop.set()

@@ -34,7 +34,7 @@ complete or drop a task he did not ask about, and never write task notes
 through the vault MCP or a `python -c` one-liner.
 
 Rules the code enforces, so explain them rather than work around them:
-- A task is something THE OWNER will do, phrased as an action. "Kevin forked
+- A task is something THE OWNER will do, phrased as an action. "Robin forked
   the repo" is rejected — it's a report, not a task.
 - Someone else's commitment is status `waiting`, not a task on his list.
 - A deadline guessed from a meeting ("next week") is shown with `?` and is

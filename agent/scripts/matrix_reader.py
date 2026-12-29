@@ -98,6 +98,7 @@ _BRIDGE_BOTS = {
     "@twitterbot:localhost",
     "@signalbot:localhost",
     "@slackbot:localhost",
+    "@instagrambot:localhost",
 }
 
 # Bot MXID → the docker container running that bridge. Health used to be inferred
@@ -118,6 +119,10 @@ _BOT_CONTAINER = {
     # has no logins → "unknown", which check_oauth flags until the login is done.
     "@signalbot:localhost": "matrix-signal",
     "@slackbot:localhost": "matrix-slack",
+    # Instagram re-added 2026-11-22 on the dedicated mautrix/meta:ig-v26.11 image
+    # (override file); upstream had dropped IG from the main image in 2026-08.
+    # Added to health 2026-11-30 after an audit found it running but unmonitored.
+    "@instagrambot:localhost": "matrix-meta-instagram",
 }
 
 # bridge_state values that mean the bridge cannot carry messages, → why.

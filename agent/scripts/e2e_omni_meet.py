@@ -3,7 +3,10 @@
 Run inside Hermes' runtime AND in the login session (gog's tokens are in the Keychain), i.e. as a
 one-shot LaunchAgent — see docs/omni/meetings.md. It never touches anyone else:
 
-  voice     synthesize a line with Hermes' configured TTS → 24 kHz PCM (nothing is played)
+  voice     read the owner's Omni voice from Prism and speak two fixed test sentences in it, streamed,
+            into Omni's virtual microphone (BlackHole 2ch). Nobody hears it unless a meeting is using
+            that microphone, so never run it while Omni is in a call. Reports which voice spoke, how
+            long until the first audio, and whether playback kept real time.
   model     three synthetic transcripts through the real tool-less reply model + the filter
   calendar  (--calendar) create a throwaway Meet event on the owner's calendar with NO guests, approve
             attending it through the real tool (adds Omni to the invite, no emails), verify, and leave
@@ -38,13 +41,25 @@ def plugin():
 
 
 def voice(p) -> dict:
-    from omni_meet_e2e import speech
-    paths = speech.synthesize("This is a test of Omni's meeting voice.")
-    pcm = speech.to_pcm(paths)
+    from omni_meet_e2e import speech, voice as omni_voice
+    plan = omni_voice.plan()
     d = Path(tempfile.mkdtemp())
     (d / "speaker.pcm").write_bytes(b"")
-    secs = speech.play(d, pcm)
-    return {"ok": secs > 1.0, "seconds": round(secs, 2), "files": len(paths)}
+    text = ("This is a test of Omni's meeting voice. It should start within a second, "
+            "and it should be the voice chosen in the Omni app.")
+    t0 = time.monotonic()
+    res = speech.speak(d, text, plan)
+    wall = time.monotonic() - t0
+    first = None if res.first_audio_at is None else int((res.first_audio_at - t0) * 1000)
+    return {"ok": not res.error and not res.unspoken and res.seconds > 1.0 and bool(res.voices)
+                  and res.voices[0] == plan.steps[0].label,
+            "setting_read_from_prism": plan.source == "prism", "chosen_by_owner": plan.chosen,
+            "chain": [s.label for s in plan.steps], "spoke_with": res.voices, "fallbacks": res.fallbacks,
+            "first_audio_ms": first, "first_synth_ms": res.first_synth_ms,
+            "speech_seconds": round(res.seconds, 2), "wall_seconds": round(wall, 2),
+            # Paced at real time: the wall clock is the speech plus well under a second of start and tail.
+            "kept_real_time": abs(wall - res.seconds) < 1.5,
+            "error": res.error, "unspoken": len(res.unspoken)}
 
 
 def model(p) -> dict:

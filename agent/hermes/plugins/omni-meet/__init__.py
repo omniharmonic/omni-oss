@@ -5,11 +5,16 @@ Owner decision 2026-11-12 (docs/omni/meetings.md):
     the invite from the owner's calendar);
   * speak only in meetings where he separately approves speaking, only when addressed by name, under
     strict rules — and he sees every line it says;
+  * answer in the meeting chat only in meetings where he separately approves chat replies (2026-12-07),
+    only his own messages that name Omni — and he sees every reply it writes;
   * it is not a substitute for meeting transcripts (captions are lossy) — it is participation.
 
 Pieces: rules (pure), store (grants), gcal (invite), meetbot (Hermes' google_meet bot as a library),
-bot_launcher (bot-side: no conversational voice), speech (verbatim TTS → bot microphone),
-conductor (the gateway loop), tools (what the agent calls; the guard gates them).
+bot_launcher (bot-side: no conversational voice; reads and types the chat), voice (which voice: the Omni
+voice the owner chose in the app, read from Prism, which also makes the audio), passages (pure: a reply
+cut into speakable passages while it is being written), speech (passages → streamed audio → the bot's
+microphone), chat (the chat files shared with the bot), conductor (the gateway loop), tools (what the
+agent calls; the guard gates them).
 """
 
 from __future__ import annotations

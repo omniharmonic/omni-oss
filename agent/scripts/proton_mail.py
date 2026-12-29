@@ -180,16 +180,17 @@ def keychain_read(account: str = ACCOUNT) -> Optional[str]:
 def keychain_write(password: str, account: str = ACCOUNT) -> None:
     """Store (or replace) the Bridge password.
 
-    Delegates to buzz_agents.write_secret, which passes the value on STDIN.
+    The value goes in on STDIN.
     `-w <value>` would put the password in argv, where any process running as
     this user can read it out of `ps` — that form once exposed every Buzz nsec
     on this machine. `-T /usr/bin/security` is the ACL that lets the launchd
     job read it back without a GUI prompt.
     """
-    from buzz_agents import write_secret
-
     try:
-        write_secret(KEYCHAIN_SERVICE, account, password)
+        subprocess.run(
+            ["security", "add-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account,
+             "-U", "-T", "/usr/bin/security", "-w"],
+            input=f"{password}\n{password}\n", text=True, capture_output=True, check=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
             f"keychain write failed: {(exc.stderr or '').strip()}") from exc

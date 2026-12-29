@@ -16,13 +16,22 @@ verifies; see scripts/send_grant.py).
     # -> {"ok": True, "approval_id": "apr_…", "sent": False, ...}
 
 CLI (body / text on stdin with `-`):
-    python3 scripts/omni_propose.py email --to a@b.co [--cc c@d.co] --subject S --body-file -
-    python3 scripts/omni_propose.py email-reply --note NOTE_ID --expect-to a@b.co --body-file -
-    python3 scripts/omni_propose.py message --room '!room:server' --body-file -
+    python3 scripts/omni_propose.py email --to a@b.co [--cc c@d.co] --subject S --body-file - [--attach FILE ...]
+    python3 scripts/omni_propose.py email-reply --note NOTE_ID --expect-to a@b.co --body-file - [--attach FILE ...]
+    python3 scripts/omni_propose.py message --room '!room:server' --body-file -      (iMessage/SMS: --room <blueBubblesChatGuid>)
+    python3 scripts/omni_propose.py message --new-handle +15555550177 [--network imessage|sms] --body-file -
+                                    (STARTS an iMessage/SMS conversation: the address from the person's note or
+                                     from the owner, never guessed; refused if a conversation with it exists)
     python3 scripts/omni_propose.py tweet --text-file -
     python3 scripts/omni_propose.py calendar-invite --title T --start ISO --end ISO [--attendee a@b.co ...] [--with-meet]
     python3 scripts/omni_propose.py calendar-rsvp --event-id ID --response accepted|declined|tentative
     python3 scripts/omni_propose.py action --title T --reaches WHO --steps-file - [--url U] [--grant tool.browser-act ...]
+
+An email draft may carry up to 5 attachments (18 MB together): `--attach` / `attachments` take the
+full path of a file in the workspace or a temporary directory, or an Omni upload id (u_...). The
+file's bytes are handed to Prism here, once (hermes/plugins/omni-bridge/attachments.py decides what
+may be read: never a credential, a link or a folder). Prism keeps its own copy, shows it on the
+draft, and binds its sha256 into what the owner approves; that copy is what is sent.
 
 kind `action` is for an outward step no other kind covers (a booking page's Confirm, a web form,
 a sign-up). The owner may approve it whenever he likes; Prism then starts a turn that does exactly
@@ -66,15 +75,63 @@ _REQUIRED = {
 ACTION_DEFAULT_EXPIRY_S = 7 * 86400
 
 
-def _grantable() -> Dict[str, str]:
-    """{rule id: title} an action may name, from the guard's own table (one source of truth)."""
+def _plugin_module(name: str):
+    """One stand-alone module of the omni-bridge plugin (the guard's own rules: one source of truth)."""
     import importlib.util
-    path = Path(__file__).resolve().parents[1] / "hermes" / "plugins" / "omni-bridge" / "guard_table.py"
-    spec = importlib.util.spec_from_file_location("omni_propose_guard_table", str(path))
+    path = Path(__file__).resolve().parents[1] / "hermes" / "plugins" / "omni-bridge" / (name + ".py")
+    spec = importlib.util.spec_from_file_location("omni_propose_" + name, str(path))
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod  # dataclasses resolve their module by name
     spec.loader.exec_module(mod)
-    return mod.grantable()
+    return mod
+
+
+def _grantable() -> Dict[str, str]:
+    """{rule id: title} an action may name, from the guard's own table."""
+    return _plugin_module("guard_table").grantable()
+
+
+def stage_attachments(payload: Dict[str, Any], base: str, token: str, transport: Optional["Transport"]) -> Dict[str, Any]:
+    """The payload with every attachment as a Prism id. A path is read under the guard's rules and its
+    bytes posted to Prism's loopback hook (which keeps its own copy); ids pass through. Raises ProposeError."""
+    att, paths = _plugin_module("attachments"), _plugin_module("paths")
+    try:
+        wanted = att.entries(payload.get("attachments"))
+    except att.Refused as e:
+        raise ProposeError("%s %s" % (e, NOT_SENT))
+    out = {k: v for k, v in payload.items() if k != "attachments"}
+    if not wanted:
+        return out
+    ids, budget = [], att.MAX_TOTAL_BYTES
+    for entry in wanted:
+        known = att.as_id(entry)
+        if known:
+            ids.append(known)
+            continue
+        if _secret_path(Path(entry).expanduser().resolve()):
+            raise ProposeError("refusing to attach a credential file. %s" % NOT_SENT)
+        try:
+            name, data = att.read(entry, paths, budget)
+        except att.Refused as e:
+            raise ProposeError("%s %s" % (e, NOT_SENT))
+        budget -= len(data)
+        url = base + att.STAGE_PATH + "?" + urllib.parse.urlencode({"name": name})
+        headers = {"Content-Type": "application/octet-stream", "Accept": "application/json",
+                   "Authorization": "Bearer " + token, "User-Agent": "omni-propose/1.0"}
+        try:
+            status, raw = (transport or _http_post)(url, data, headers)
+            res = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as e:
+            raise ProposeError("the Omni gateway is not reachable (%s). %s" % (type(e).__name__, NOT_SENT))
+        if status != 201 or not isinstance(res, dict) or not att.STAGED_ID.match(str(res.get("id") or "")):
+            detail = res.get("detail") if isinstance(res, dict) else None
+            raise ProposeError("%s could not be attached (%s). %s" % (
+                name[:80], detail[:200] if isinstance(detail, str) and detail else "the gateway answered %s" % status, NOT_SENT))
+        ids.append(res["id"])
+    if len(set(ids)) != len(ids):
+        raise ProposeError("the same attachment is listed twice. %s" % NOT_SENT)
+    out["attachments"] = ids
+    return out
 
 
 def action_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -166,7 +223,9 @@ def propose(kind: str, payload: Dict[str, Any], summary: Optional[str] = None,
         raise ProposeError("kind must be one of %s. %s" % (", ".join(KINDS), NOT_SENT))
     if not isinstance(payload, dict):
         raise ProposeError("payload must be an object. %s" % NOT_SENT)
-    missing = [k for k in _REQUIRED[kind] if payload.get(k) in (None, "", [])]
+    # A message draft that STARTS an iMessage/SMS conversation names an address instead of a room.
+    starts = kind == "message" and isinstance(payload.get("newConversation"), dict) and payload.get("roomId") in (None, "")
+    missing = [k for k in (("body",) if starts else _REQUIRED[kind]) if payload.get(k) in (None, "", [])]
     if missing:
         raise ProposeError("the %s draft is missing %s. %s" % (kind, ", ".join(missing), NOT_SENT))
     if kind == "action":
@@ -180,6 +239,10 @@ def propose(kind: str, payload: Dict[str, Any], summary: Optional[str] = None,
         raise ProposeError("the Omni gateway is not configured for this process "
                            "(OMNI_SERVICE_TOKEN / OMNI_GATEWAY_URL). In an Omni or Hermes conversation, "
                            "call the omni_propose tool instead: its shell cannot see the token. %s" % NOT_SENT)
+    if "attachments" in payload:
+        if kind not in ("email", "email-reply"):
+            raise ProposeError("only an email or an email reply can carry attachments. %s" % NOT_SENT)
+        payload = stage_attachments(payload, base, token, transport)
     body: Dict[str, Any] = {"kind": kind, "payload": payload}
     if thread_id:
         body["threadId"] = thread_id
@@ -199,12 +262,25 @@ def propose(kind: str, payload: Dict[str, Any], summary: Optional[str] = None,
     except Exception:
         res = {}
     if status == 201 and isinstance(res, dict) and isinstance(res.get("id"), str):
-        return {
+        # An iMessage/SMS draft (a Comms draft) is approved on its card in the Omni app, or in Comms.
+        ch = res.get("channel") if isinstance(res.get("channel"), dict) else {}
+        where = ("in the Omni app or in Comms, for that conversation%s" % (" (%s)" % ch["network"] if isinstance(ch.get("network"), str) else "")
+                 if ch.get("approveIn") == "comms" else "in the Omni app (Needs you)")
+        out = {
             "ok": True, "approval_id": res["id"], "status": res.get("status", "pending"),
             "expires_at": res.get("expiresAt"), "sent": False,
-            "message": "The draft is waiting for the owner's review in the Omni app (Needs you). "
-                       "Nothing has been sent; only his approval of this exact draft sends it.",
+            "message": "The draft is waiting for the owner's review %s. "
+                       "Nothing has been sent; only his approval of this exact draft sends it." % where,
         }
+        wanted = payload.get("attachments") or []
+        attached = res.get("attachments") if isinstance(res.get("attachments"), list) else []
+        if wanted and len(attached) != len(wanted):
+            # An older Prism stores the draft WITHOUT its files and still answers 201.
+            out["warning"] = ("The Omni gateway did not confirm the attachments: the draft may have been "
+                              "stored without them. Check the draft before approving.")
+        elif attached:
+            out["attachments"] = attached
+        return out
     detail = res.get("detail") if isinstance(res, dict) else None
     hint = (" (%s)" % detail[:200]) if isinstance(detail, str) and detail else ""
     raise ProposeError("the Omni gateway answered %s%s. %s" % (status, hint, NOT_SENT))
@@ -247,12 +323,20 @@ def _payload(args) -> Tuple[str, Dict[str, Any]]:
     k = args.kind
     if k == "email":
         return k, {k2: v for k2, v in {"to": args.to, "cc": args.cc, "subject": args.subject,
-                                       "body": _read(args.body_file) if args.body_file else args.body}.items() if v}
+                                       "body": _read(args.body_file) if args.body_file else args.body,
+                                       "attachments": args.attach}.items() if v}
     if k == "email-reply":
         return k, {k2: v for k2, v in {"noteId": args.note, "expectTo": args.expect_to, "cc": args.cc,
-                                       "body": _read(args.body_file) if args.body_file else args.body}.items() if v}
+                                       "body": _read(args.body_file) if args.body_file else args.body,
+                                       "attachments": args.attach}.items() if v}
     if k == "message":
-        return k, {"roomId": args.room, "body": _read(args.body_file) if args.body_file else args.body}
+        body = _read(args.body_file) if args.body_file else args.body
+        if args.new_handle:
+            nc = {"handle": args.new_handle, **({"network": args.network} if args.network else {})}
+            return k, {"newConversation": nc, "body": body}
+        if args.network:
+            raise ProposeError("--network goes with --new-handle (a conversation that exists keeps its own service)")
+        return k, {"roomId": args.room, "body": body}
     if k == "tweet":
         return k, {"text": _read(args.text_file) if args.text_file else args.text}
     if k == "calendar-invite":
@@ -279,14 +363,23 @@ def main(argv=None) -> int:
     e.add_argument("--subject", required=True)
     e.add_argument("--body")
     e.add_argument("--body-file")
+    e.add_argument("--attach", action="append", help="a file to attach: full path, or an Omni upload id (repeatable, at most 5)")
     r = sub.add_parser("email-reply")
     r.add_argument("--note", required=True)
     r.add_argument("--expect-to", action="append", required=True)
     r.add_argument("--cc", action="append")
     r.add_argument("--body")
     r.add_argument("--body-file")
+    r.add_argument("--attach", action="append", help="a file to attach: full path, or an Omni upload id (repeatable, at most 5)")
     m = sub.add_parser("message")
-    m.add_argument("--room", required=True)
+    target = m.add_mutually_exclusive_group(required=True)
+    target.add_argument("--room",
+                        help="the conversation's message-thread note metadata: matrixRoomId ('!room:server'), "
+                             "or blueBubblesChatGuid for iMessage/SMS")
+    target.add_argument("--new-handle",
+                        help="START an iMessage/SMS conversation with this phone number (with its country code) or "
+                             "email address, from the person's note or from the owner; never guessed")
+    m.add_argument("--network", choices=("imessage", "sms"), help="with --new-handle: the service (default imessage)")
     m.add_argument("--body")
     m.add_argument("--body-file")
     t = sub.add_parser("tweet")

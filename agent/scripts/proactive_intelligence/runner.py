@@ -298,6 +298,8 @@ def refusal_reason(error):
     timeout, or other."""
     if isinstance(error, TimeoutError):
         return 'timeout'
+    if type(error).__name__ == 'ModelsUnavailable':
+        return 'models-unavailable'
     text = str(error)
     if not text.startswith(('MemoryGuardError', 'ToolPolicyError')):
         return 'other'
@@ -615,7 +617,8 @@ class Runner:
             if isinstance(error,TimeoutError):failure['refusal']='timeout'
             elif isinstance(error,RuntimeError) and str(error).startswith(('MemoryGuardError','ToolPolicyError')):failure['refusal']=str(error).split(' ',1)[0]
             failure['reason']=refusal_reason(error)
-            self.state.finish(run,'failed',failure,result.get('usage') if isinstance(result,dict) else None)
+            # No model answered: the items keep their tries and the run its place in the day's budget.
+            self.state.finish(run,'failed',failure,result.get('usage') if isinstance(result,dict) else None,outage=failure['reason']=='models-unavailable')
             raise
         if live: receipts.extend(self.flush(routine))
         return {'wakeAgent': True, 'runId': run, 'mode': 'live' if live else 'shadow', 'decisions': decisions, 'publications': len(receipts), **({'vaultTools': vault_tools} if self.cards else {}), **self.failure_receipt()}

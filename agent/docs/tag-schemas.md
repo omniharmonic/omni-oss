@@ -97,8 +97,8 @@ Or, interactively in Claude Code, the MCP tool `update-tag`.
     },
     "relationship_type": {
       "type": "string",
-      "description": "Relationship to the owner",
-      "enum": ["collaborator", "stakeholder", "contact", "advisor", "funder"]
+      "description": "Relationship to the owner (contact is the neutral default; message triage boosts collaborator, stakeholder, family and close)",
+      "enum": ["contact", "collaborator", "stakeholder", "advisor", "funder", "family", "close", "friend", "community", "partner"]
     },
     "timezone": {
       "type": "string",

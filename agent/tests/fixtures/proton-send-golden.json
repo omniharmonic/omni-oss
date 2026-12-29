@@ -1,0 +1,45 @@
+{
+ "note": "Composed by scripts/proton_send.py as it stood on main at 14af3cd (before attachments), with Date and Message-ID fixed. tests/test_email_attachments.py asserts a message WITHOUT attachments is still these exact bytes.",
+ "date": "Mon, 07 Dec 2026 09:00:00 -0700",
+ "messageId": "<golden.1@example.com>",
+ "cases": [
+  {
+   "args": {
+    "to": [
+     "owner@example.com"
+    ],
+    "subject": "Note to self",
+    "body": "plain body\n\n1. one\n2. two\n\n-- Alex\n"
+   },
+   "raw": "From: Alex Morgan <owner@example.com>\r\nTo: owner@example.com\r\nSubject: Note to self\r\nDate: Mon, 07 Dec 2026 09:00:00 -0700\r\nMessage-ID: <golden.1@example.com>\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\n\r\nplain body\r\n\r\n1. one\r\n2. two\r\n\r\n-- Alex\r\n"
+  },
+  {
+   "args": {
+    "to": [
+     "owner@example.com"
+    ],
+    "subject": "Grüße",
+    "body": "Grüße — naïve ✓\n",
+    "cc": [
+     "owner@example.com"
+    ]
+   },
+   "raw": "From: Alex Morgan <owner@example.com>\r\nTo: owner@example.com\r\nCc: owner@example.com\r\nSubject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\nDate: Mon, 07 Dec 2026 09:00:00 -0700\r\nMessage-ID: <golden.1@example.com>\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\nMIME-Version: 1.0\r\n\r\nGr=C3=BC=C3=9Fe =E2=80=94 na=C3=AFve =E2=9C=93\r\n"
+  },
+  {
+   "args": {
+    "to": [
+     "owner@example.com"
+    ],
+    "subject": "Re: Invoice",
+    "body": "See below.\n",
+    "in_reply_to": "parent@mail.example",
+    "references": [
+     "MYuExxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx==@protonmail.internalid",
+     "root@mail.example"
+    ]
+   },
+   "raw": "From: Alex Morgan <owner@example.com>\r\nTo: owner@example.com\r\nSubject: Re: Invoice\r\nDate: Mon, 07 Dec 2026 09:00:00 -0700\r\nMessage-ID: <golden.1@example.com>\r\nIn-Reply-To: <parent@mail.example>\r\nReferences: <MYuExxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx==@protonmail.internalid>\r\n <root@mail.example> <parent@mail.example>\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\n\r\nSee below.\r\n"
+  }
+ ]
+}

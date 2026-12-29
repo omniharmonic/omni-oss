@@ -26,6 +26,10 @@ Hermes (NousResearch hermes-agent) + this repo's plugins (agent/hermes/plugins)
    └─ routines/                        prompt routines as templates filled from config/identity.yaml
 ```
 
+What a turn may do is decided in code, not by the prompt. Among other things the guard refuses credential files and wallet keys, holds a browser that can pay until the owner has approved that exact order and its maximum total, marks notes flagged as possible prompt injection as untrusted, never lets a turn make or end a vault key, and keeps the agent from editing its own guard. An approved email covers its attachments byte for byte.
+
+These rules lower the risk; they do not remove it. The agent runs as your macOS user, so treat the machine it runs on as you would one you lend to an assistant. Report a hole as described in Prism's [`SECURITY.md`](https://github.com/omniharmonic/prism/blob/main/SECURITY.md).
+
 Every outbound path is behind one door: a script that sends (mail, chat, calendar invite) refuses to run without a grant the Prism server signs when the owner approves that exact draft in the app (`scripts/send_grant.py`). Without the grant, Omni can only propose (`scripts/omni_propose.py`).
 
 ## Requirements
@@ -71,6 +75,8 @@ The routines, integrations and the Meet bot read who the owner is from the envir
 | `TELEGRAM_BOT_TOKEN` | Optional. With `OMNI_OWNER_TELEGRAM_CHAT`, lets `scripts/send_telegram.py` notify the owner's own chat (nobody else). |
 | `MATRIX_HOMESERVER`, `MATRIX_USER`, `MATRIX_ACCESS_TOKEN` | Optional. The Matrix bridge reader (`scripts/matrix_reader.py`). |
 
+`agent/config/models.yaml` says which model does the engine's own small jobs: the privacy review in meetings and the stand-in for when the proactive engine's model does not answer. It ships pointing at a local server with a placeholder model name. Put yours there; until then the review fails closed and there is no stand-in.
+
 Omni's commands run with an empty environment except an allow-list (`hermes/plugins/omni-bridge/sandbox.py`, `ENV_ALLOW`), which includes the identity names above but never a credential.
 
 Routines are installed one at a time, paused first: see [`agent/routines/README.md`](agent/routines/README.md). The memory system is described in [`agent/memory/README.md`](agent/memory/README.md). The Meet bot needs Hermes' `google_meet` plugin as a library, Playwright Chrome, and (for speaking) the BlackHole virtual microphone; see [`agent/hermes/skills/omni-meetings/SKILL.md`](agent/hermes/skills/omni-meetings/SKILL.md).
@@ -101,7 +107,7 @@ The original agent is a much larger system. Not included, by design or for a lat
 
 - **Never published: data.** Memory, state, outputs, logs, transcripts, vault exports, contact lists, the original persona, `.env` files, keys, tokens, OAuth client files and wallet material. `agent/memory/` ships empty and `.gitignore` keeps yours out.
 - **Owner-specific routines**: the original's daily-tweet prompt and nightly vault-weave prompt (written around one person's voice and vaults). The engine's `tweet` routine is here; its prompt is generic.
-- **The Telegram bot and its relays** (`telegram_bot.py`, `relays.py`, the `omni_cli.py` command hub and `hermes/scripts/omni-run.sh`), the **missions** engine, the rest of the **standing agent** (bootstrap, dedup, deliberation, writers), the **dashboard**, **swarm** and **Buzz** chat agents, the tweet senders (`omni_tweet_send.py`, `twitter_post.py`), `meeting_followup.py`, the wallet and Safe scripts, `omni_ship.py` (self-improvement shipping) and the launchd job files. The guard table still names some of these as things it blocks or gates, and the briefing, tasks and commitments skills still point at `omni_cli.py` for their read commands; the scripts themselves are not shipped. `tests/conftest.py` lists the six tests skipped for that reason.
+- **The Telegram bot and its relays** (`telegram_bot.py`, `relays.py`, the `omni_cli.py` command hub and `hermes/scripts/omni-run.sh`), the **missions** engine, the rest of the **standing agent** (bootstrap, dedup, deliberation, writers), the **dashboard**, **swarm** and **Buzz** chat agents, the tweet senders (`omni_tweet_send.py`, `twitter_post.py`), `meeting_followup.py`, the wallet and Safe scripts, `omni_ship.py` (self-improvement shipping), the health alarm for the proactive engine and the launchd job files. Without `omni_ship.py`, a change the agent wants to make to its own skills is kept as a proposal in its workspace and never applied. The guard table still names some of these as things it blocks or gates, and the briefing, tasks and commitments skills still point at `omni_cli.py` for their read commands; the scripts themselves are not shipped. `tests/conftest.py` lists the six tests skipped for that reason.
 - The Prism-side dev stub for running the app without a real Hermes (`apps/server/scripts/omni-dev.sh`) is not in the public Prism repository yet.
 
 ## Licence

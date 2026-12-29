@@ -1,7 +1,7 @@
 """Explicit synthetic-only native Hermes smoke. No gateway publication or vault reads.
 
 PYTHONPATH=scripts <Hermes Python> -m proactive_intelligence.smoke \
-  --invoke --hermes-path ~/.hermes/hermes-agent --model gpt-5.6-sol \
+  --invoke --hermes-path ~/.hermes/hermes-agent --model gpt-6.2-sol \
   --provider openai-codex
 """
 import argparse

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from proactive_intelligence.state import State
+from proactive_intelligence.state import NONROUTINE_DAILY_LIMIT, NONROUTINE_HOURLY_LIMIT, State
 from proactive_intelligence.runner import Runner
 
 NOW = 1791720000000
@@ -57,9 +57,10 @@ class CoreTests(unittest.TestCase):
     def test_hourly_cap_uses_denver_hour(self):
         self.spend(NOW,2); self.ingest(event('third'))
         self.assertIsNone(self.state.reserve(NOW)); self.assertIsNotNone(self.state.reserve(NOW+3600000))
-    def test_daily_nonroutine_cap_is_20(self):
-        for h in range(10): self.spend(NOW+h*3600000,2)
-        self.ingest(event('late')); self.assertIsNone(self.state.reserve(NOW+10*3600000))
+    def test_daily_cap_lasts_the_whole_working_day(self):
+        self.assertEqual(NONROUTINE_DAILY_LIMIT, NONROUTINE_HOURLY_LIMIT*13)
+        self.state.db.executemany("INSERT INTO runs(id,day,bucket,status,started,until_at) VALUES(?,'2026-10-11','ordinary','done',0,0)",[('r%d'%i,) for i in range(NONROUTINE_DAILY_LIMIT-1)])
+        self.spend(NOW,1); self.ingest(event('late')); self.assertIsNone(self.state.reserve(NOW))
     def test_routine_runs_do_not_consume_nonroutine_budget(self):
         self.spend(NOW,2); self.spend(NOW,1,routine='tweet'); self.spend(NOW,1,routine='nightly-review')
         self.ingest(event('t3',routine='tweet')); self.assertIsNone(self.state.reserve(NOW))

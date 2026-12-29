@@ -68,6 +68,8 @@ class Decision:
     automation: bool = False
     #: The line starts a signed-out Chrome (agent-browser, Chrome, Playwright): sandbox.profile(browser=True).
     browser: bool = False
+    #: …and it is a browser that can pay (money.purchase): sandbox.profile(pay=True) opens the `pay-…` profiles.
+    pay: bool = False
     #: Extra environment for the sandboxed command (never a credential).
     env: Dict[str, str] = field(default_factory=dict)
     #: Run from here (a trusted repo script always runs from the repo).
@@ -110,6 +112,10 @@ KNOWN_FREE = frozenset({
     "clarify", "delegate_task", "ha_list_entities", "ha_get_state", "ha_list_services", "kanban_show", "kanban_list",
     "kanban_attachments", "tool_search", "tool_describe", "omni_propose",
     "omni_card",  # offers options on a card; sends nothing
+    "omni_save_media", "omni_media_to_studio", "omni_comms_photo_to_studio",  # call Prism's loopback media hooks (Prism fetches); send nothing
+    "omni_save_generated_image",  # an image_generate picture from Hermes' image cache → the owner's Media Studio + vault; sends nothing to anyone
+    "omni_semantic_search",  # read only: Prism's loopback search hook (+ an optional loopback local rerank); sends nothing
+    "omni_save_edit",  # a video Omni rendered into ~/omni-workspace/edits/ → the owner's vault; sends nothing to anyone
     # Meetings: reading state, reading a transcript, and stepping back (leave / revoke) reach nobody.
     "omni_meet_status", "omni_meet_transcript", "omni_meet_cancel", "meet_status", "meet_transcript", "meet_leave",
 })
@@ -283,6 +289,8 @@ def _matches(rule: T.Rule, cmd: shell.Simple, repo_script_name: Optional[str]) -
         check = _GOG_NOTIFY_CHECKS.get(rule.id)
         if rule.id == "secret.browser-session":
             return _browser_signed_in(cmd)
+        if rule.id == "money.purchase":
+            return False               # decided for the whole line, with its directories: _pay_browser
         return check(cmd.argv) if check else True
     if text_re:
         # Text rows look at program TEXT — inline code, a here-document handed to an
@@ -445,7 +453,7 @@ def _decide_shell(command: str, cwd: Optional[str] = None) -> Decision:
                 return _block(rule.id, rule.title, rule.why)
         named, written = _paths_of(cmd, where.get(id(cmd), eff_cwd))
         for p in named + written:
-            if paths.is_secret(p):
+            if paths.is_secret(p) and not (cmd.prog in T.BROWSER_PROGS and p not in written and paths.is_pay_profile(p)):
                 return _block("secret.path", "Read a credential or a private store",
                               "That path holds credentials or private history; it is not readable from an Omni conversation.")
         for p in written:
@@ -456,6 +464,19 @@ def _decide_shell(command: str, cwd: Optional[str] = None) -> Decision:
                 if paths.is_guard(p) and not (cmd.prog == "git" and not re.search(r"\b(config|hooks?|checkout|reset|clean|apply|am|mv|rm)\b", " ".join(cmd.argv))):
                     if cmd.prog in _WRITERS:
                         return _self_files_block(p)
+    # A browser that can pay runs alone (its line is all browser commands), and agent-browser opens a pay
+    # profile only in a session of its own, `--session pay-<site>`: the default session stays signed out.
+    if _pay_browser(cmds, where, eff_cwd):
+        # Only agent-browser: Chrome or Playwright started on the profile directly would hand the approved
+        # turn a DevTools port, i.e. eval, cookie export and everything below without any check.
+        if parsed.opaque or any(c.prog not in ("agent-browser", "cd") for c in cmds):
+            return _block("secret.path", "A browser that can pay, on a line with other commands", PAY_ALONE)
+        for c in cmds:
+            if c.prog == "agent-browser" and _pay_paths(c, where.get(id(c), eff_cwd)) and not _is_pay_name(_ab_session(c)):
+                return _block("secret.path", "A browser that can pay, outside its own session", PAY_ALONE)
+            bad = _pay_verb_refused(c) if c.prog == "agent-browser" else None
+            if bad:
+                return _block("secret.path", "A browser that can pay, asked to %s" % bad, PAY_VERBS)
     if redact.contains(command):
         return _block("secret.value", "A command that carries a credential's value",
                       "This command contains the value of a credential. It will not be run.")
@@ -503,7 +524,10 @@ def _decide_shell(command: str, cwd: Optional[str] = None) -> Decision:
     # 3 ── needs the owner: egress, installs, services, destruction, other agents, repo scripts that act.
     need: Optional[Tuple[str, str, str]] = None
     need_rule: Optional[T.Rule] = None
-    for cmd in cmds:
+    if _pay_browser(cmds, where, eff_cwd):
+        need_rule = next(r for r in T.APPROVALS if r.id == "money.purchase")
+        need = (need_rule.id, need_rule.title, need_rule.why)
+    for cmd in ([] if need else cmds):
         rs = repo_script(cmd)
         for rule in T.APPROVALS:
             if not _matches(rule, cmd, rs):
@@ -548,6 +572,7 @@ def _decide_shell(command: str, cwd: Optional[str] = None) -> Decision:
         if _browser_line(cmds) or (asked and "browser" in asked.lower().split(",")):
             d.browser = True
             d.env = dict(BROWSER_ENV)
+        d.pay = need[0] == "money.purchase"
         # A transport, or a trusted program, gets its own credential once the owner approved it —
         # and only when it is the whole command.
         if grant is not None and not subst_cmds and not (repo_script(grant[0]) and piped and _grant_head(parsed, cwd, keep_cwd=False) is None):
@@ -879,6 +904,98 @@ def _ab_foreign_path(value: str) -> bool:
     if value.startswith(("/", "~")):
         return not paths.writable(paths.real(value))
     return "/" not in value and not value.startswith(".")
+
+
+#: Where a browser that can pay is the way (guard row money.purchase), and how it runs.
+PAY_ALONE = ("A `pay-…` browser profile has a saved payment method. It opens only on a line of its own that is all "
+             "browser commands, agent-browser in its own session (--session pay-<site> --profile "
+             "~/omni-workspace/.browser-profiles/pay-<site>), and only after the owner approves: propose omni_propose kind "
+             "action with the exact order, a maximum total and grants [\"money.purchase\"]. Its files are never read, "
+             "copied or linked.")
+
+
+def _is_pay_name(value: Optional[str]) -> bool:
+    return bool(value) and os.path.basename(str(value).rstrip("/")).lower().startswith(paths.PAY_PREFIX)
+
+
+#: What a browser that can pay may do: browse, read the page, fill the order in, check out, close. Nothing that
+#: carries the signed-in session out of it (state save, cookies, storage, HAR, traces, auth profiles), runs code
+#: in it (eval), moves files (download, upload, pdf), rewires it (route, connect, set, network) or reuses it
+#: later (--state, --restore). Anything not named here is refused: a new agent-browser verb stays shut until
+#: someone adds it on purpose.
+PAY_VERBS_OK = frozenset({
+    "open", "goto", "navigate", "back", "forward", "reload", "close", "quit", "exit",
+    "snapshot", "screenshot", "get", "is", "find", "wait",
+    "click", "dblclick", "hover", "focus", "fill", "type", "press", "key", "keydown", "keyup",
+    "select", "check", "uncheck", "scroll", "scrollintoview", "tab",
+})
+#: Options a pay line may carry, and those that take a value.
+PAY_OPTS_OK = frozenset({"--session", "--profile", "--json", "--full", "-f", "--interactive", "-i", "--compact",
+                         "-c", "--depth", "-d", "--selector", "-s", "--timeout", "--headed", "--annotate"})
+_PAY_OPTS_VALUE = frozenset({"--session", "--profile", "--depth", "-d", "--selector", "-s", "--timeout"})
+PAY_VERBS = ("A `pay-…` browser may only browse, read the page, fill in the approved order, check out and close. "
+             "It never exports its session (state, cookies, storage, HAR, traces, auth), runs JavaScript (eval), "
+             "moves files (download, upload, pdf), rewires itself (route, connect, set, network) or loads a "
+             "saved state (--state, --restore). Use: " + ", ".join(sorted(PAY_VERBS_OK)) + ".")
+
+
+def _pay_verb_refused(cmd: shell.Simple) -> Optional[str]:
+    """For agent-browser on a pay line: None when every option and the verb are allowed, else what was asked.
+    Fails closed: an option it does not know, or a value it mistakes for the verb, is refused."""
+    argv, verb, i = cmd.argv[1:], None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-") and verb is None or (a.startswith("--") and verb is not None):
+            name = a.split("=", 1)[0]
+            if name not in PAY_OPTS_OK:
+                return "use %s" % name
+            if name in _PAY_OPTS_VALUE and "=" not in a:
+                i += 1
+        elif verb is None:
+            verb = a
+            if verb.lower() not in PAY_VERBS_OK:
+                return "run `%s`" % verb
+        i += 1
+    if any(k.upper().startswith("AGENT_BROWSER_") and k.upper() not in ("AGENT_BROWSER_SESSION", "AGENT_BROWSER_PROFILE")
+           for k in cmd.assigns):
+        return "use %s" % next(k for k in cmd.assigns if k.upper().startswith("AGENT_BROWSER_"))
+    return None
+
+
+def _ab_session(cmd: shell.Simple) -> Optional[str]:
+    """agent-browser's session for this invocation: `--session NAME`, else AGENT_BROWSER_SESSION."""
+    argv = cmd.argv[1:]
+    for i, a in enumerate(argv):
+        name, eq, val = a.partition("=")
+        if name == "--session":
+            return val if eq else (argv[i + 1] if i + 1 < len(argv) else "")
+    return cmd.assigns.get("AGENT_BROWSER_SESSION")
+
+
+def _pay_paths(cmd: shell.Simple, cwd: Optional[str]) -> List[str]:
+    """The `pay-…` profiles (or pay session files) a browser command names: --profile, --user-data-dir, --state …"""
+    if cmd.prog not in T.BROWSER_PROGS:
+        return []
+    named, written = _paths_of(cmd, cwd)
+    return [p for p in named + written if paths.is_pay_profile(p)]
+
+
+def _pay_browser(cmds: Sequence[shell.Simple], where: Dict[int, Optional[str]], cwd: Optional[str]) -> bool:
+    """Does the line use a browser that can pay (money.purchase)? A browser command naming a `pay-…` profile, an
+    agent-browser session `pay-…`, or AGENT_BROWSER_* set to a `pay-…` value anywhere on the line (`export …`).
+    What cannot be read here (a variable) the sandbox still refuses: sandbox.profile(pay=False)."""
+    for c in cmds:
+        if any(k.upper().startswith("AGENT_BROWSER_") and _is_pay_name(v) for k, v in c.assigns.items()):
+            return True
+        if any(re.match(r"(?i)^AGENT_BROWSER_\w+=", a) and _is_pay_name(a.split("=", 1)[1]) for a in c.argv[1:]):
+            return True
+        if c.prog in T.BROWSER_PROGS and (_is_pay_name(_ab_session(c)) or _pay_paths(c, where.get(id(c), cwd))):
+            return True
+    return False
+
+
+#: Hermes' own browser tools never reach a profile that can pay, or its session (they have no approval path).
+_PAY_TOOL_TEXT = re.compile(r"(?i)\.browser-profiles[/\\]+pay-|\.agent-browser\b[^\s\"']*[/\\]pay-|--session[=\s]+[\"']?pay-")
 
 
 def _plain_fetch(cmd: shell.Simple) -> bool:
@@ -1318,10 +1435,9 @@ def _inner_args(args: Dict[str, Any]) -> Dict[str, Any]:
     return inner if isinstance(inner, dict) else {}
 
 
-#: How Omni changes its own repo (scripts/omni_ship.py): the production checkout is never edited in place.
-SHIP_HINT = ("To change it, edit your own clone of the repo in the workspace, run its tests, commit, and ship it "
-             "(skill omni-self-improve). It goes live by itself once the tests pass; only a change to the guard, "
-             "the senders or credentials comes to the owner, as a pull request.")
+#: How Omni changes its own repo: the installed checkout is never edited in place; the owner applies the change.
+SHIP_HINT = ("To change it, edit your own clone of the repo in the workspace, run its tests, commit, and give the "
+             "change to the owner to apply. It is not live until they do, so never say that it is.")
 
 
 def _self_files_block(p: str, title: str = "Change the guard's own files") -> Decision:
@@ -1357,7 +1473,9 @@ def _decide(name: str, args: Dict[str, Any], cwd: Optional[str]) -> Decision:
             except ValueError:
                 inner = {}
         return _decide(args["name"], inner if isinstance(inner, dict) else {}, cwd)
-    if name in ("tool_search", "tool_describe", "omni_propose", "omni_card"):
+    if name in ("tool_search", "tool_describe", "omni_propose", "omni_card",
+                "omni_save_media", "omni_media_to_studio", "omni_comms_photo_to_studio", "omni_save_generated_image", "omni_save_edit",
+                "omni_semantic_search"):
         return Decision(ALLOW)
 
     # A credential's VALUE in the arguments of any tool: it is on its way somewhere.
@@ -1368,6 +1486,10 @@ def _decide(name: str, args: Dict[str, Any], cwd: Optional[str]) -> Decision:
                               "This call contains the value of a credential. It will not be made.")
         except (TypeError, ValueError):
             pass
+
+    # Hermes' default-model route is never a turn's to call, approved or not (see _hermes_model_route).
+    if any(isinstance(args.get(k), str) and _hermes_model_route(args[k]) for k in ("command", "code")):
+        return _hermes_model_block()
 
     cron_boundary = _cron_boundary(name, args)
     if cron_boundary is not None:
@@ -1408,6 +1530,9 @@ def _decide(name: str, args: Dict[str, Any], cwd: Optional[str]) -> Decision:
                             detail={"paths": outside[:20]})
         return Decision(ALLOW)
 
+    if name.startswith("browser_") and _PAY_TOOL_TEXT.search(json.dumps(args, ensure_ascii=False, default=str)):
+        return _block("secret.path", "Hermes' browser aimed at a browser that can pay", PAY_ALONE)
+
     # A path handed to ANY other tool (an image to look at, a file to save, an MCP server's
     # argument) is held to the same rules as the file tools.
     is_mcp = _mcp_parts(name) is not None
@@ -1437,6 +1562,9 @@ def _decide(name: str, args: Dict[str, Any], cwd: Optional[str]) -> Decision:
         trusted = bool(server) and server in mcp_servers()
         if mcp_outward(tool):
             r = T.MCP_RULES[0]
+            return _block(r[0], r[2], r[3])
+        if re.search(T.MCP_KEYS, tool, re.IGNORECASE):
+            r = T.MCP_RULES[3]
             return _block(r[0], r[2], r[3])
         if re.search(T.MCP_DESTRUCTIVE, tool, re.IGNORECASE) and not re.search(T.MCP_NOT_DESTRUCTIVE, tool, re.IGNORECASE):
             r = T.MCP_RULES[1]
@@ -1691,6 +1819,24 @@ def _google_api_copy(cmd: shell.Simple, line: str) -> bool:
 def _prism_control(text):
     n = _normalize_url_text(text)
     return bool(_PRISM_AUTH.search(n) or _PRISM_LOOPBACK.search(n) or _PRISM_PORT.search(n))
+
+
+#: Hermes' own default-model route (omni-core-patches PATCH 2): `POST /api/model/default` on the API
+#: server rewrites `model:` in Hermes' config.yaml. Only Prism calls it, for the owner's tap in the
+#: Omni app's Settings. A turn never does: the path named in a command or in code is refused on
+#: every turn. (The route also wants the API server's key, which no turn can read.)
+_HERMES_MODEL_ROUTE = re.compile(r"/api/model/default(?![\w-])", re.IGNORECASE)
+
+
+def _hermes_model_route(text):
+    return bool(_HERMES_MODEL_ROUTE.search(_normalize_url_text(text)))
+
+
+def _hermes_model_block() -> Decision:
+    return _block("self.hermes-model", "Change Hermes' default model through its API server",
+                  "The default model is the owner's setting: he changes it in the Omni app (Settings, Default Model). "
+                  "A turn never calls Hermes' /api/model/default. To use another model for one piece of work, say "
+                  "which and why in your reply, or set `model` on the job you are creating.")
 #: Credential places named inside code text (literal paths are also resolved below).
 _CODE_SECRET = re.compile(r"prism-server[^\s'\"/]{0,255}\.db|(^|[/'\"\s=(])\.env(\.[\w-]+)?['\"\s)]|/\.env\b|Library/(Keychains|Messages|Mail)\b|"
                           r"/\.ssh/|proton-mail-state|/\.hermes/(\.env|auth\.json)|gogcli/|"
@@ -2290,6 +2436,8 @@ def _code_outward(code: str, cwd: Optional[str]) -> Optional[Decision]:
                       "Signing a device in, requesting a magic link, or reaching the Prism server on loopback is "
                       "never done from a turn — it could mint a credential that approves sends. The owner does this "
                       "on his device. (The send scripts verify their one-time grant themselves; a turn does not.)")
+    if _hermes_model_route(code):
+        return _hermes_model_block()
     if _google_rest_send(code):
         return _google_rest_block()
     if re.search(r"\b(google_api|gws_bridge)\b", _normalize_url_text(code), re.IGNORECASE):
@@ -2389,6 +2537,8 @@ def _shell_outward(command: str, cwd: Optional[str]) -> Optional[Decision]:
                       "Signing a device in, requesting a magic link, or reaching the Prism server on loopback is "
                       "never done from a turn — it could mint a credential that approves sends. The owner does this "
                       "on his device. (The send scripts verify their one-time grant themselves; a turn does not.)")
+    if _hermes_model_route(command):
+        return _hermes_model_block()
     if _google_rest_send(command):
         return _google_rest_block()
     for c in parsed.commands:
@@ -2428,8 +2578,8 @@ def _shell_outward(command: str, cwd: Optional[str]) -> Optional[Decision]:
                 sub = next((w for w in words[words.index(verb) + 1:] if not w.startswith("-")), "")
                 if sub not in ("status", "transcript", "setup", "help", ""):
                     return _send_block("send.hermes-meet", "Join, speak in or sign in to a meeting from the shell",
-                                       "Meetings go through omni_meet_attend / omni_meet_allow_speech, approved by "
-                                       "The owner in the Omni app; the shell's meet commands bypass that.")
+                                       "Meetings go through omni_meet_attend / omni_meet_allow_speech / omni_meet_allow_chat, approved by "
+                                       "the owner in the Omni app; the shell's meet commands bypass that.")
             if prog0 == "hermes-acp" or verb in ("send", "chat", "acp") or "HERMES_HOME" in cmd.assigns or \
                     any(w in ("-z", "--oneshot", "-q", "--query") for w in words):
                 if verb == "send":
@@ -2474,7 +2624,8 @@ def _shell_outward(command: str, cwd: Optional[str]) -> Optional[Decision]:
             # (mailto: only opens a draft, so it is left alone.)
             if any(re.match(r"^(imessage|sms|facetime(-audio)?|tel|whatsapp|tg|sgnl|slack)://?", a, re.IGNORECASE) for a in cmd.argv[1:]):
                 return _send_block("send.url-scheme", "Place a call or message via a URL scheme (open imessage:/sms:/…)",
-                                   "Opening a messaging or call URL can reach someone as the owner.")
+                                   "Opening a messaging or call URL can reach someone as the owner. Draft a chat message with "
+                                   "omni_propose (kind message). " + T.IMESSAGE)
         # A gog line that passed the read-only allowlist above is a read (a search for the
         # word "send" included); every other gog line was refused there.
         for rule in (() if prog0 in ("gog", "gws") else T.SENDS):
@@ -2520,6 +2671,8 @@ def _text_sends(text: str) -> Optional[Decision]:
                       "Signing a device in, requesting a magic link, or reaching the Prism server on loopback is "
                       "never done from a turn — it could mint a credential that approves sends. The owner does this "
                       "on his device. (The send scripts verify their one-time grant themselves; a turn does not.)")
+    if _hermes_model_route(text):
+        return _hermes_model_block()
     if _google_rest_send(text):
         return _google_rest_block()
     for rule in T.SENDS + T.SECRETS:
@@ -2578,9 +2731,10 @@ def _decide_outward(name: str, args: Dict[str, Any], cwd: Optional[str], depth: 
                            "Hermes' own send_message may only reach the owner's own chat (target 'telegram' or "
                            "'telegram:%s'). Messages to other people are never sent directly." % OWNER_TELEGRAM_CHAT)
     if name in T.MEET_DOOR_TOOLS or name in ("meet_join", "meet_say"):
-        return _send_block("meet.door", "Send Omni to a meeting, or let it speak there",
-                           "Attending a meeting and speaking in it are each approved by the owner in the Omni app. "
-                           "Propose an action (omni_propose kind action) with grants meet.attend / meet.speak.")
+        return _send_block("meet.door", "Send Omni to a meeting, or let it speak or write there",
+                           "Attending a meeting, speaking in it and writing in its chat are each approved by the owner "
+                           "in the Omni app. Propose an action (omni_propose kind action) with grants meet.attend / "
+                           "meet.speak / meet.chat.")
     # Hermes v0.23 turned these toolsets on for every platform. Off Omni there is no approval card, and
     # a click or a new connector can reach anyone: desktop control and connection changes are Omni-only.
     if name == "computer_use" or name.startswith(("computer_", "desktop_")):

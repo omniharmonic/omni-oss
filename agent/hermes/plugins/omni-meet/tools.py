@@ -2,6 +2,7 @@
 
   omni_meet_attend        meet.attend  APPROVE on Omni turns (grantable to an approved action); refused elsewhere
   omni_meet_allow_speech  meet.speak   APPROVE on Omni turns (grantable); refused elsewhere
+  omni_meet_allow_chat    meet.chat    APPROVE on Omni turns (grantable); refused elsewhere
   omni_meet_say           meet.say     APPROVE on Omni turns; refused elsewhere
   omni_meet_status / omni_meet_transcript / omni_meet_cancel   free — they read, or step back
 """
@@ -117,7 +118,7 @@ def attend(args: Dict[str, Any], **_kw) -> str:
         r = dict(r or {})
         live = r.get("status") in ("joining", "joined")
         r.update(key=key, event_id=event_id or None, calendar_id=calendar_id if event_id else None, url=url, code=code,
-                 title=title, start=start, end=end, attend=True, speak=bool(r.get("speak")),
+                 title=title, start=start, end=end, attend=True, speak=bool(r.get("speak")), chat=bool(r.get("chat")),
                  invited=invited, attend_approved_at=now)
         if event_id:
             r["attendees"] = attendees   # for the Minutes recording (The owner's own record, 0600)
@@ -127,9 +128,15 @@ def attend(args: Dict[str, Any], **_kw) -> str:
         return r
 
     rec = store.update(key, change)
+    off = [what for what, on in (("speaking", rec.get("speak")), ("chat replies", rec.get("chat"))) if not on]
     return _ok(meeting=key, title=title, starts=_when(start), ends=_when(end), invited_on_calendar=invited,
-               invite_note=invite_note, speaking=rec.get("speak"),
+               invite_note=invite_note, speaking=rec.get("speak"), chat_replies=rec.get("chat"),
                plan="Omni joins two minutes before the start, listening only, and leaves at the end.",
+               # Each is its own approval, and easy to forget: say plainly what is NOT on, so the owner can ask.
+               not_approved=off,
+               tell_owner=("In this meeting Omni will not %s: each needs his own approval "
+                              "(omni_meet_allow_speech / omni_meet_allow_chat)." % " or ".join(
+                                  {"speaking": "speak", "chat replies": "answer in the chat"}[w] for w in off)) if off else None,
                readiness=_readiness())
 
 
@@ -154,7 +161,14 @@ def allow_speech(args: Dict[str, Any], **_kw) -> str:
     if key is None:
         return _err("Omni is not approved to attend that meeting; approve attending first (omni_meet_attend)")
     rec = store.update(key, lambda r: dict(r, speak=True, speak_approved_at=time.time()))
-    return _ok(meeting=key, title=rec.get("title"), speaking=True,
+    chat_note = None
+    if not rec.get("chat"):
+        # 2026-12-08: speaking was approved, he then wrote "@omni …" in the chat and nothing answered.
+        chat_note = ("Chat replies are NOT on in this meeting: Omni answers aloud but not in the chat. If he may "
+                     "write to Omni there, propose that too (a separate action: steps \"omni_meet_allow_chat "
+                     "meeting=%s\", grants [\"meet.chat\"]), and tell him it is waiting in the Omni app." % key)
+    return _ok(meeting=key, title=rec.get("title"), speaking=True, chat_replies=bool(rec.get("chat")),
+               tell_owner=chat_note,
                rules="Answers only when addressed as Omni; two sentences; nothing private; never commits the owner.",
                note=("Omni rejoins with its voice on." if rec.get("status") in ("joining", "joined") else
                      "Omni will join with its voice on."),
@@ -162,11 +176,47 @@ def allow_speech(args: Dict[str, Any], **_kw) -> str:
                                  "joins listening only and tells the owner.")
 
 
+# ── chat replies ────────────────────────────────────────────────────────────
+
+ALLOW_CHAT_SCHEMA = {
+    "name": "omni_meet_allow_chat",
+    "description": (
+        "Let Omni answer in the chat of ONE meeting it is approved to attend: when the owner writes a chat "
+        "message there that names Omni (\"@omni …\"), it replies in the chat — plain text, one short message "
+        "(never more than 1,000 characters), nothing private (everyone in the call can read the chat) — and every reply it writes "
+        "(or holds back) is sent to the owner. Separate from speaking: a spoken question is still answered "
+        "aloud only where speaking is approved. Until the meeting ends, or until cancelled. Needs the owner's "
+        "approval; propose an action with grants [\"meet.chat\"] (with meet.attend if not yet attending)."),
+    "parameters": {"type": "object", "properties": {
+        "meeting": {"type": "string", "description": "The meeting: its calendar event_id, Meet code or key"},
+    }, "required": ["meeting"]},
+}
+
+
+def allow_chat(args: Dict[str, Any], **_kw) -> str:
+    key = store.find(str(args.get("meeting") or ""))
+    if key is None:
+        return _err("Omni is not approved to attend that meeting; approve attending first (omni_meet_attend)")
+    if store.load()[key].get("status") not in ("scheduled", "joining", "joined"):
+        return _err("Omni is not attending that meeting now; approve attending first (omni_meet_attend), then chat replies")
+    rec = store.update(key, lambda r: dict(r, chat=True, chat_approved_at=time.time(), chat_unready_notified=None))
+    note = ("Omni answers in the chat from now on." if rec.get("status") == "joined" else
+            "Omni will answer in the chat once it is in the call.")
+    if rec.get("status") == "joined" and rec.get("chat_ready") is False:
+        note = ("Approved, but Omni cannot use this meeting's chat right now: %s. Tell the owner."
+                % (rec.get("chat_ready_reason") or "the chat is not usable"))
+    return _ok(meeting=key, title=rec.get("title"), chat_replies=True, chat_ready=rec.get("chat_ready"),
+               rules="Answers in the chat only the owner's messages that name Omni; plain text, one short message; "
+                     "nothing private; every reply is sent to the owner.",
+               note=note)
+
+
 SAY_SCHEMA = {
     "name": "omni_meet_say",
     "description": (
         "Say this exact sentence out loud, now, in the meeting Omni is in (it must be in the meeting with "
-        "speaking approved). The words are spoken verbatim. Needs the owner's approval of the exact text."),
+        "speaking approved). The words are spoken verbatim, in the Omni voice the owner chose in the Omni app. "
+        "Needs the owner's approval of the exact text."),
     "parameters": {"type": "object", "properties": {
         "text": {"type": "string", "description": "Exactly what to say: at most two short sentences, plain words"},
     }, "required": ["text"]},
@@ -210,7 +260,10 @@ def status(args: Dict[str, Any], **_kw) -> str:
             continue
         rows.append({"meeting": k, "title": m.get("title"), "starts": _when(m.get("start")), "ends": _when(m.get("end")),
                      "status": m.get("status"), "speaking_approved": bool(m.get("speak")), "spoken": len(m.get("spoken", [])),
-                     "held_back": len(m.get("held", [])), "error": m.get("error")})
+                     "chat_replies_approved": bool(m.get("chat")), "chat_replies": len(m.get("chat_sent", [])),
+                     "chat_ready": m.get("chat_ready"), "chat_ready_reason": m.get("chat_ready_reason"),
+                     "held_back": len(m.get("held", [])), "error": m.get("error"),
+                     "last_timing": (m.get("timings") or [None])[-1]})
     try:
         bot = meetbot.status()
     except Exception as exc:  # noqa: BLE001
@@ -243,10 +296,11 @@ def transcript(args: Dict[str, Any], **_kw) -> str:
 CANCEL_SCHEMA = {
     "name": "omni_meet_cancel",
     "description": ("Step back from a meeting: scope \"speech\" turns Omni's voice off there (it keeps listening); "
+                    "scope \"chat\" stops its chat replies there (it keeps reading the chat); "
                     "scope \"attendance\" cancels attending (it leaves now if it is in). Needs no approval."),
     "parameters": {"type": "object", "properties": {
         "meeting": {"type": "string", "description": "event_id, Meet code or key"},
-        "scope": {"type": "string", "enum": ["speech", "attendance"]},
+        "scope": {"type": "string", "enum": ["speech", "chat", "attendance"]},
     }, "required": ["meeting", "scope"]},
 }
 
@@ -258,7 +312,10 @@ def cancel(args: Dict[str, Any], **_kw) -> str:
     if args.get("scope") == "speech":
         store.update(key, lambda r: dict(r, speak=False, speak_revoked_at=time.time()))
         return _ok(meeting=key, speaking=False)
-    rec = store.update(key, lambda r: dict(r, status="cancelled", attend=False, cancelled_at=time.time()))
+    if args.get("scope") == "chat":
+        store.update(key, lambda r: dict(r, chat=False, chat_revoked_at=time.time()))
+        return _ok(meeting=key, chat_replies=False)
+    rec = store.update(key, lambda r: dict(r, status="cancelled", attend=False, chat=False, cancelled_at=time.time()))
     try:
         st = meetbot.status()
         if st.get("alive") and st.get("url") == rec.get("url"):
@@ -271,6 +328,7 @@ def cancel(args: Dict[str, Any], **_kw) -> str:
 TOOLS = (
     (ATTEND_SCHEMA, attend, "🎧"),
     (ALLOW_SPEECH_SCHEMA, allow_speech, "🗣️"),
+    (ALLOW_CHAT_SCHEMA, allow_chat, "💬"),
     (SAY_SCHEMA, say, "🔈"),
     (STATUS_SCHEMA, status, "📋"),
     (TRANSCRIPT_SCHEMA, transcript, "📝"),

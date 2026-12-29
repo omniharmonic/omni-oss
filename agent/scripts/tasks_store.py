@@ -115,7 +115,7 @@ def _to_task(note) -> dict:
 
     `description` is the one-line headline every surface prints, so it is the
     TITLE when one exists. It used to prefer the metadata `description`, which
-    writers fill with a context sentence ("Kevin forked the Ma Earth QF app…")
+    writers fill with a context sentence ("Robin forked the Ma Earth QF app…")
     while `title` holds the actual task ("Get added to technefoundation/qf-app").
     The context sentence is kept as `details`.
     """

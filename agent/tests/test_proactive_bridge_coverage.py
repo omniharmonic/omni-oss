@@ -36,10 +36,10 @@ class Tests(unittest.TestCase):
         self.assertFalse(guard.refresh()['healthy'])
     def test_exact_trusted_probe_bounded_and_result_is_state_only(self):
         calls=[];raw=bridge();raw.update(authenticated_as='PRIVATE ID',homeserver='PRIVATE URL',bridge_detail={'telegrambot':'SECRET'},joined_rooms=900)
-        raw['bridges']['signalbot']='not deployed'
+        raw['bridges']['linkedinbot']='not deployed'
         def run(args,**kwargs):calls.append((args,kwargs));return SimpleNamespace(returncode=0,stdout='MATRIX HEALTH CHECK\n--- JSON ---\n'+json.dumps(raw))
         value=fresh_bridge_health(run=run,clock=lambda:NOW)
-        self.assertEqual(set(value),{'checkedAt','synapse','auth','bridges'});self.assertNotIn('PRIVATE',json.dumps(value));self.assertNotIn('SECRET',json.dumps(value));self.assertNotIn('signalbot',value['bridges'])
+        self.assertEqual(set(value),{'checkedAt','synapse','auth','bridges'});self.assertNotIn('PRIVATE',json.dumps(value));self.assertNotIn('SECRET',json.dumps(value));self.assertNotIn('linkedinbot',value['bridges'])
         args,kwargs=calls[0];self.assertEqual(args[0],sys.executable);self.assertTrue(args[1].endswith('/scripts/matrix_reader.py'));self.assertEqual(args[2:],["health"]);self.assertEqual(kwargs['timeout'],15);self.assertFalse(kwargs['check']);self.assertNotIn('shell',kwargs)
     def test_malformed_failed_oversized_and_partial_probe_hold(self):
         for result in [SimpleNamespace(returncode=1,stdout='--- JSON ---\n{}'),SimpleNamespace(returncode=0,stdout='bad'),SimpleNamespace(returncode=0,stdout='x'*32769),SimpleNamespace(returncode=0,stdout='--- JSON ---\n{'),SimpleNamespace(returncode=0,stdout='--- JSON ---\n'+json.dumps({'bridges':{}}))]:

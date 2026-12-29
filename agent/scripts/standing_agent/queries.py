@@ -461,6 +461,55 @@ def query_recent_calibration(client: ParachuteClient,
 # Section 12 — New since last cycle (ephemeral)
 # ---------------------------------------------------------------------------
 
+# Triage already decided these. "low", spam and build failures are noise; "urgent" and "action-required" reach
+# the owner through the two-hourly alerts (relays.compose_alerts), so this pass would only repeat them.
+NOT_NEW = {"low", "spam", "ci-failure", "duplicate", "agent-instructions", "urgent", "action-required"}
+SHOW_NEW = 30        # of each kind; the packet says how many more there were
+
+
+def one_line(text, limit: int) -> str:
+    """Someone else's text as one short line, so it cannot pose as another line of the packet."""
+    text = " ".join(str(text or "").replace("|", "/").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _when(ms) -> Optional[datetime]:
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def new_emails(notes, since: datetime, until: Optional[datetime] = None) -> list[dict]:
+    out = []
+    for n in notes:
+        ts = _parse_iso(n.created_at or "")
+        if not ts or ts <= since or (until and ts > until) or NOT_NEW & set(n.tags or []):
+            continue
+        m = n.metadata or {}
+        out.append({"subject": one_line(m.get("subject"), 120), "from": one_line(m.get("from"), 60),
+                    "ts": ts.astimezone(MST).strftime("%a %H:%M"), "at": ts, "path": n.path})
+    return sorted(out, key=lambda e: e["at"], reverse=True)
+
+
+def new_messages(notes, since: datetime, until: Optional[datetime] = None) -> list[dict]:
+    """The last message of every chat someone else wrote in. A chat the owner has answered is not new."""
+    out = []
+    for n in notes:
+        m = n.metadata or {}
+        ts = _when(m.get("lastInboundMessageAt") or m.get("lastMessageAt"))
+        if (not ts or ts <= since or (until and ts > until) or m.get("lastMessageIsSelf")
+                or NOT_NEW & set(n.tags or [])):
+            continue
+        text = one_line(m.get("lastMessageText"), 200)
+        if not text:
+            continue
+        sender, title = one_line(m.get("lastMessageSender"), 40), one_line(m.get("title"), 50)
+        out.append({"from": sender or title or "?", "chat": title if title.lower() != sender.lower() else "",
+                    "text": text, "ts": ts.astimezone(MST).strftime("%a %H:%M"), "at": ts, "path": n.path})
+    return sorted(out, key=lambda e: e["at"], reverse=True)
+
+
 def query_new_since(client: ParachuteClient, since: datetime) -> dict:
     """What's landed in Parachute since the given timestamp."""
     out = {
@@ -468,36 +517,50 @@ def query_new_since(client: ParachuteClient, since: datetime) -> dict:
         "since": since.isoformat(),
     }
     try:
-        for n in client.query_notes(tag="email", limit=30,
-                                    include_content=False, newest_first=True):
-            ts = _parse_iso(n.created_at or "")
-            if ts and ts > since:
-                m = n.metadata or {}
-                out["new_emails"].append({
-                    "subject": (m.get("subject") or "")[:80],
-                    "from": (m.get("from") or "")[:60],
-                    "ts": (n.created_at or "")[:19],
-                    "path": n.path,
-                })
-            elif ts and ts < since:
-                break  # newest-first; subsequent are older
+        out["new_emails"] = new_emails(client.query_notes(
+            tag="email", limit=300, include_content=False, newest_first=True), since)
     except Exception as e:
-        logger.debug("new_emails query failed: %s", e)
+        logger.warning("new emails could not be read: %s", e)
 
     try:
-        for n in client.query_notes(tag="transcript", limit=10,
-                                    include_content=False, newest_first=True):
-            ts = _parse_iso(n.created_at or "")
-            if ts and ts > since:
-                m = n.metadata or {}
-                out["new_transcripts"].append({
-                    "title": m.get("title") or (n.path or "").split("/")[-1],
-                    "ts": (n.created_at or "")[:19],
-                    "path": n.path,
-                })
-            elif ts and ts < since:
-                break
+        # Every chat, not the newest notes: a chat's note is as old as the chat, its last message is not.
+        out["new_messages"] = new_messages(client.query_notes(
+            tag="message-thread", limit=10000, include_content=False), since)
     except Exception as e:
-        logger.debug("new_transcripts query failed: %s", e)
+        logger.warning("new chats could not be read: %s", e)
+
+    try:
+        for n in client.query_notes(tag="transcript", limit=20, include_content=False, newest_first=True):
+            ts = _parse_iso(n.created_at or "")
+            if ts and ts > since and "duplicate" not in (n.tags or []):
+                out["new_transcripts"].append({
+                    "title": one_line((n.metadata or {}).get("title") or (n.path or "").split("/")[-1], 100),
+                    "ts": ts.astimezone(MST).strftime("%a %H:%M"), "path": n.path})
+    except Exception as e:
+        logger.warning("new transcripts could not be read: %s", e)
 
     return out
+
+
+def query_people_who_wrote(client: ParachuteClient, new: dict) -> list[dict]:
+    """Who the new items are from, for those the owner already has a note on. No ranking, nobody added."""
+    build_email_index(client, force_refresh=False)
+    by_name: dict = defaultdict(list)
+    for rp in people_resolver._INDEX_CACHE["by_path"].values():
+        if (rp.raw_metadata or {}).get("status") != "merged_into_canonical" and not rp.is_non_human and " " in rp.name:
+            by_name[rp.name.lower()].append(rp)
+    found = {}
+    for item in new.get("new_emails", [])[:SHOW_NEW] + new.get("new_messages", [])[:SHOW_NEW]:
+        name = re.sub(r"\s*<.*$", "", item["from"]).strip("\"' ").lower()
+        address = people_resolver.EMAIL_RE.search(item["from"])
+        rp = people_resolver.resolve_by_email(address[0], client) if address else None
+        if rp is None and len(by_name.get(name, [])) == 1:     # two people of one name: say nothing
+            rp = by_name[name][0]
+        if rp is None:
+            continue
+        m = rp.raw_metadata or {}
+        orgs = m.get("organizations") if isinstance(m.get("organizations"), list) else []
+        orgs = [re.sub(r"[\[\]]", "", str(o)).split("/")[-1] for o in orgs]
+        who = [one_line(x, 60) for x in (m.get("role"), m.get("relationship_type"), ", ".join(orgs)) if x and isinstance(x, str)]
+        found[rp.path] = {"name": one_line(rp.name, 40), "who": "; ".join(who), "last": str(m.get("last-contact") or "")[:10]}
+    return list(found.values())

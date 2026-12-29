@@ -39,6 +39,9 @@ def load():
 M = load()
 from omni_meet_under_test import assistant, bot_launcher, conductor, gcal, googleauth, meetbot, minutes, rules, speech, store, tools  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import omni_meet_fakes as fakes  # noqa: E402
+
 
 def clock(ts):
     return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
@@ -132,7 +135,8 @@ class Home(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="omni-meet-home-")
         # Never the real Minutes app: a socket path where nothing listens.
-        p = patch.dict(os.environ, {"HERMES_HOME": self.home,
+        # The immediate "One moment." for lookups has its own tests (test_omni_meet_voice.EarlyAck).
+        p = patch.dict(os.environ, {"HERMES_HOME": self.home, "OMNI_MEET_EARLY_ACK": "off",
                                     "MINUTES_CONTROL_SOCKET": os.path.join(self.home, "no-minutes.sock")})
         p.start()
         self.addCleanup(p.stop)
@@ -488,7 +492,12 @@ class Meeting(Home):
                                   (conductor, "ask_model", lambda prompt, system=None, schema=None: dict(self.review)),
                                   (conductor, "ask_omni", lambda prompt, session: (self.prompts.append(prompt), self.answer)[1]),
                                   (conductor, "is_solo", lambda d: self.solo),
-                                  (conductor, "say", lambda d, t: self.said.append(t) or 1.0)):
+                                  (conductor, "say", lambda d, t: self.said.append(t) or 1.0),
+                                  # A spoken answer is streamed: the same fake answer, and a speaker with no audio.
+                                  (conductor, "stream_omni", fakes.streamer(lambda: self.answer, self.prompts)),
+                                  (conductor, "open_speaker", fakes.opener(self.said)),
+                                  (conductor, "warm_voice", lambda: 0),
+                                  (conductor, "propose_action", lambda *a, **k: None)):
             p = patch.object(target, fn, value)
             p.start()
             self.addCleanup(p.stop)
@@ -658,13 +667,13 @@ class Meeting(Home):
 
     def test_a_slow_turn_gets_a_short_acknowledgement_and_a_failed_one_a_natural_line(self):
         self.joined_with_voice()
-        slow = lambda prompt, session: (time.sleep(0.3), "Done: three tasks are open.")[1]
-        with patch.object(conductor, "ask_omni", slow), patch.object(assistant, "ACK_AFTER_S", 0.05):
+        self.answer = lambda prompt, session: (time.sleep(0.3), "Done: three tasks are open.")[1]
+        with patch.object(assistant, "ACK_AFTER_S", 0.05):
             self.ask(1, "Omni, how many tasks are open?")
         self.assertIn(self.said[0], assistant.ACKS)
         self.assertEqual(self.said[1], "Done: three tasks are open.")
-        with patch.object(conductor, "ask_omni", lambda p, s: None):
-            self.ask(20, "Omni, what's new in my vault?")
+        self.answer = None
+        self.ask(20, "Omni, what's new in my vault?")
         self.assertIn(self.said[-1], assistant.TIMEOUT_LINES)
         self.assertIn("could not answer", self.sent[-1])
 

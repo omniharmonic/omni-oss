@@ -18,3 +18,9 @@ python_dependencies:
 provides_tools:
   - omni_propose
   - omni_card
+  - omni_save_media
+  - omni_media_to_studio
+  - omni_comms_photo_to_studio
+  - omni_save_generated_image
+  - omni_save_edit
+  - omni_semantic_search

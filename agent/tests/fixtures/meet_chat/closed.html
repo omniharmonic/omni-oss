@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Meet (reconstruction, chat closed)</title></head>
+<body>
+<div class="toolbar">
+  <button aria-label="Leave call">Leave</button>
+  <button aria-label="Chat with everyone" aria-pressed="false" id="chat">Chat</button>
+</div>
+<div id="slot"></div>
+<script>
+  document.getElementById('chat').addEventListener('click', (e) => {
+    const b = e.currentTarget, open = b.getAttribute('aria-pressed') === 'true';
+    b.setAttribute('aria-pressed', open ? 'false' : 'true');
+    document.getElementById('slot').innerHTML = open ? '' :
+      '<aside role="complementary"><div data-test-list></div><textarea aria-label="Send a message to everyone" maxlength="4000"></textarea></aside>';
+  });
+</script>
+</body></html>

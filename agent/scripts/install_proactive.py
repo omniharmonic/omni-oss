@@ -39,7 +39,7 @@ def configured_role(home):
     if not isinstance(role,dict):role={'default':role}
     from dotenv import dotenv_values
     environment=dotenv_values(home/'.env')
-    return (os.environ.get('OMNI_PROACTIVE_MODEL') or environment.get('OMNI_PROACTIVE_MODEL') or role.get('model') or role.get('default') or 'gpt-5.6-sol',
+    return (os.environ.get('OMNI_PROACTIVE_MODEL') or environment.get('OMNI_PROACTIVE_MODEL') or role.get('model') or role.get('default') or 'gpt-6.2-sol',
             os.environ.get('OMNI_PROACTIVE_PROVIDER') or environment.get('OMNI_PROACTIVE_PROVIDER') or role.get('provider') or 'openai-codex')
 
 def _wrapper_python(repo):

@@ -121,6 +121,8 @@ def select(rows, now, score=None, watchers=None, deadline_baselines=None):
                 reason = ('Chat may contain a scheduling invitation or proposed times. Check the complete calendar, notify the owner, and propose grounded response options.'
                           if scheduling else 'New or changed important correspondence. Verify whether a reply is needed; do not assume reply debt.')
                 ev = event(n,'unprocessed',now,reason=reason)
+                # state.py orders the queue by this: what triage marked for him goes before an ordinary chat.
+                ev['score'] = 2 if tags & {'urgent','priority'} else 1 if tags & {'important','action-required'} else 0
         elif not inactive and (kind == 'task' or 'task' in tags or kind in {'promise','commitment'}):
             status = normalize_status(str(m.get('status') or 'pending'))
             owner = str(m.get('owner') or m.get('assigned') or '').strip().lower()

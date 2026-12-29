@@ -131,5 +131,196 @@
       "body": "On my way\n",
       "digest": "a0a6f2137bdabfb8d6214241e17e065ceca3f75e9a802aaaeea8c2b3089e8785"
     }
+  ],
+  "emailAttachments": [
+    {
+      "kind": "email",
+      "payload": {
+        "to": [
+          "kevin@example.org"
+        ],
+        "subject": "Invoice 2026-12",
+        "body": "The invoice is attached.\n",
+        "attachments": [
+          {
+            "id": "da_AAAAAAAAAAAAAAAAAAAAAA",
+            "name": "Invoice 2026-12.pdf",
+            "mime": "application/pdf",
+            "size": 48213,
+            "sha256": "52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786"
+          }
+        ]
+      },
+      "store": "/srv/omni-draft-attachments",
+      "ext": [
+        "pdf"
+      ],
+      "argv": [
+        "send",
+        "--approved",
+        "--json",
+        "--body-file",
+        "-",
+        "--subject",
+        "Invoice 2026-12",
+        "--to",
+        "kevin@example.org",
+        "--allow-external",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_AAAAAAAAAAAAAAAAAAAAAA.pdf\",\"sha256\":\"52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786\",\"size\":48213,\"name\":\"Invoice 2026-12.pdf\",\"mime\":\"application/pdf\"}"
+      ],
+      "body": "The invoice is attached.\n",
+      "digest": "76944dd730f748ca9467c477ed1df696df752725e54c5b0447d4e948f3117939"
+    },
+    {
+      "kind": "email",
+      "payload": {
+        "to": [
+          "a@b.co"
+        ],
+        "cc": [
+          "owner@example.com"
+        ],
+        "subject": "Unterlagen",
+        "body": "Drei Anh\u00e4nge \u2713\n",
+        "attachments": [
+          {
+            "id": "da_BBBBBBBBBBBBBBBBBBBBBB",
+            "name": "Rechnung M\u00fcller \u21167 (final).pdf",
+            "mime": "application/pdf",
+            "size": 1024,
+            "sha256": "8cd191f9bb1cfe26ad5d72ae23aac68cc941dd99f9d05bc122ffdd2220316e07"
+          },
+          {
+            "id": "da_AAAAAAAAAAAAAAAAAAAAAA",
+            "name": "Invoice 2026-12.pdf",
+            "mime": "application/pdf",
+            "size": 48213,
+            "sha256": "52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786"
+          },
+          {
+            "id": "da_CCCCCCCCCCCCCCCCCCCCCC",
+            "name": "-rf chart; --to x@y.co.png",
+            "mime": "image/png",
+            "size": 77,
+            "sha256": "cc57fc1903e444cf6a726490b43b27ee9f87facc037f86872201847c565b45fb"
+          }
+        ]
+      },
+      "store": "/srv/omni-draft-attachments",
+      "ext": [
+        "pdf",
+        "pdf",
+        "png"
+      ],
+      "argv": [
+        "send",
+        "--approved",
+        "--json",
+        "--body-file",
+        "-",
+        "--subject",
+        "Unterlagen",
+        "--to",
+        "a@b.co",
+        "--cc",
+        "owner@example.com",
+        "--allow-external",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_BBBBBBBBBBBBBBBBBBBBBB.pdf\",\"sha256\":\"8cd191f9bb1cfe26ad5d72ae23aac68cc941dd99f9d05bc122ffdd2220316e07\",\"size\":1024,\"name\":\"Rechnung M\u00fcller \u21167 (final).pdf\",\"mime\":\"application/pdf\"}",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_AAAAAAAAAAAAAAAAAAAAAA.pdf\",\"sha256\":\"52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786\",\"size\":48213,\"name\":\"Invoice 2026-12.pdf\",\"mime\":\"application/pdf\"}",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_CCCCCCCCCCCCCCCCCCCCCC.png\",\"sha256\":\"cc57fc1903e444cf6a726490b43b27ee9f87facc037f86872201847c565b45fb\",\"size\":77,\"name\":\"-rf chart; --to x@y.co.png\",\"mime\":\"image/png\"}"
+      ],
+      "body": "Drei Anh\u00e4nge \u2713\n",
+      "digest": "489252811d2968a986fe52cc0cadcc987a305c9c56b8bafe71ba56fae08edefd"
+    },
+    {
+      "kind": "email-reply",
+      "payload": {
+        "noteId": "vault/messages/email/n1",
+        "expectTo": [
+          "kevin@example.org"
+        ],
+        "subject": "Re: Invoice?",
+        "inReplyTo": "<m1@mail.example>",
+        "references": "<root@mail.example> <m1@mail.example>",
+        "body": "Attached, as asked.\n",
+        "attachments": [
+          {
+            "id": "da_AAAAAAAAAAAAAAAAAAAAAA",
+            "name": "Invoice 2026-12.pdf",
+            "mime": "application/pdf",
+            "size": 48213,
+            "sha256": "52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786"
+          }
+        ]
+      },
+      "store": "/srv/omni-draft-attachments",
+      "ext": [
+        "pdf"
+      ],
+      "argv": [
+        "send",
+        "--approved",
+        "--json",
+        "--body-file",
+        "-",
+        "--reply-to-note",
+        "vault/messages/email/n1",
+        "--subject",
+        "Re: Invoice?",
+        "--in-reply-to",
+        "<m1@mail.example>",
+        "--references",
+        "<root@mail.example> <m1@mail.example>",
+        "--to",
+        "kevin@example.org",
+        "--allow-external",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_AAAAAAAAAAAAAAAAAAAAAA.pdf\",\"sha256\":\"52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786\",\"size\":48213,\"name\":\"Invoice 2026-12.pdf\",\"mime\":\"application/pdf\"}"
+      ],
+      "body": "Attached, as asked.\n",
+      "digest": "99585427652420b20947565436246a83f67676b6c2d5ca01a76b9a816e3c6d04"
+    },
+    {
+      "kind": "email",
+      "payload": {
+        "to": [
+          "owner@example.com"
+        ],
+        "subject": "Copy",
+        "body": "Note to self.\n",
+        "attachments": [
+          {
+            "id": "da_AAAAAAAAAAAAAAAAAAAAAA",
+            "name": "Invoice 2026-12.pdf",
+            "mime": "application/pdf",
+            "size": 48213,
+            "sha256": "52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786"
+          }
+        ]
+      },
+      "store": "/srv/omni-draft-attachments",
+      "ext": [
+        "pdf"
+      ],
+      "argv": [
+        "send",
+        "--approved",
+        "--json",
+        "--body-file",
+        "-",
+        "--subject",
+        "Copy",
+        "--to",
+        "owner@example.com",
+        "--attach",
+        "{\"path\":\"/srv/omni-draft-attachments/da_AAAAAAAAAAAAAAAAAAAAAA.pdf\",\"sha256\":\"52d6e3de4fa0dcc29946695f93940c3e7f26f30e1e39f4b1a49ad98839112786\",\"size\":48213,\"name\":\"Invoice 2026-12.pdf\",\"mime\":\"application/pdf\"}"
+      ],
+      "body": "Note to self.\n",
+      "digest": "549e1637cb4d64207e35989b9bca1dffb5ce773cc03f34f28db9fc6edd8aec5b"
+    }
   ]
 }

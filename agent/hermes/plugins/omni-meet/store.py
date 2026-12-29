@@ -6,7 +6,7 @@ while a meeting is joined or Minutes is processing one of ours, absent when idle
 
 ``<HERMES_HOME>/omni-meet/meetings.json`` (0600). Everything under Hermes' home is a guard path:
 no Omni turn can write it (``paths.guard_paths``), so a grant exists only because an approved
-``omni_meet_attend`` / ``omni_meet_allow_speech`` call wrote it in-process. One file lock serializes
+``omni_meet_attend`` / ``omni_meet_allow_speech`` / ``omni_meet_allow_chat`` call wrote it in-process. One file lock serializes
 the gateway's conductor thread and tool calls.
 """
 

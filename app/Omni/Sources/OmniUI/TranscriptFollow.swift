@@ -13,7 +13,9 @@ struct ScrollSpot: Equatable {
     }
 
     init(_ geometry: ScrollGeometry) {
-        self.init(bottom: geometry.bounds.maxY.rounded(), end: (geometry.contentSize.height + geometry.contentInsets.bottom).rounded(), height: geometry.bounds.height.rounded())
+        // Not `bounds`: on an iPhone that leaves out the room under the bars, so at the very end it stood short of
+        // the end by the height of the title bar and the message box, and the reader never counted as back there.
+        self.init(bottom: geometry.visibleRect.maxY.rounded(), end: (geometry.contentSize.height + geometry.contentInsets.bottom).rounded(), height: geometry.bounds.height.rounded())
     }
 
     var distance: CGFloat { end - bottom }

@@ -49,11 +49,13 @@ def channel(note) -> str:
 
 def gateway_request(path: str, body=None):
     """Owner service token may reach only a plain-HTTP loopback gateway. No redirects."""
-    origin = os.environ.get("OMNI_GATEWAY_URL", "http://127.0.0.1:8787").rstrip("/")
+    # Hermes scrubs declared credentials from cron env: fall back to ~/.hermes/.env like omni_propose.
+    from omni_propose import _setting
+    origin = (_setting("OMNI_GATEWAY_URL") or "http://127.0.0.1:8787").rstrip("/")
     u = urllib.parse.urlsplit(origin)
     if u.scheme != "http" or u.hostname not in {"127.0.0.1", "localhost", "::1"} or u.username or u.password or u.path or u.query or u.fragment:
         raise ValueError("OMNI_GATEWAY_URL must be a loopback origin")
-    token = os.environ.get("OMNI_SERVICE_TOKEN", "")
+    token = _setting("OMNI_SERVICE_TOKEN")
     if len(token) < 16:
         raise ValueError("OMNI_SERVICE_TOKEN missing")
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -512,7 +514,8 @@ def open_card_sources(state_path=None, now=None, errors=None):
     now=now if now is not None else int(datetime.now(timezone.utc).timestamp()*1000)
     out={};db=None
     try:
-        db=sqlite3.connect("file:"+str(path)+"?mode=ro",uri=True,timeout=10)
+        # mode=rw + query_only, not mode=ro: a read-only open of a WAL DB whose -wal/-shm files are gone fails.
+        db=sqlite3.connect("file:"+str(path)+"?mode=rw",uri=True,timeout=10);db.execute("PRAGMA query_only=ON")
         for (payload,) in db.execute("SELECT payload FROM outbox WHERE status IN ('published','unknown')"):
             item=json.loads(payload);event=item.get("event") or {}
             if not (item.get("decision") or {}).get("card") or item.get("fallback")=="legacy":continue

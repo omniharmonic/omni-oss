@@ -62,6 +62,13 @@ is configured (`OMNI_SERVICE_TOKEN` / a loopback gateway): only a Buzz relay
 process (`OMNI_HERMES_GUARD=buzz`) skips it, because omni-buzz-guard governs it. A fault in the outward check blocks only a
 call that looks outward; anything else runs, so a bug cannot brick Telegram.
 
+`omni_propose` can also withdraw: `supersedes: [approval ids]` on a proposal names earlier drafts
+of the same Omni conversation that the new draft replaces, and Prism withdraws them in the step
+that stores the new one (`omni/supersede.ts`: the agent's own, still pending, never one the owner
+edited, never a tool-call approval). That is the only change to an existing approval an agent
+can make; it needs no approval because it can only take a draft away, never send one. Off Omni
+(no thread) it is refused.
+
 `omni_propose` is registered for every turn of a configured process. Off Omni it
 is sent with **no** `threadId` (a Telegram chat id is not an Omni thread).
 
@@ -278,8 +285,10 @@ The refusal names the legitimate path: `omni_propose` with the kind shown.
 | `send.google-comment-mention` | A Docs / Drive comment (`comments add / create / new / reply / respond`) whose text mentions someone (`@name`, `+email`, an email) or that uses `--assign` / `--mention`; a plain comment runs as usual | message |
 | `send.keep-share` | Sharing a Keep note (`gog keep … share`, `collaborators add`) | message |
 | `send.hermes-cli` | Hermes' own `hermes send` (Telegram / Discord / Slack / Signal / SMS with the gateway's tokens) | message |
-| `send.hermes-meet` | `hermes meet …` / `hermes omni-meet …` other than status, transcript, setup or help: joining, speaking or signing in to a meeting from the shell. Use `omni_meet_attend` / `omni_meet_allow_speech` (an approved action) | omni_propose kind `action` |
+| `send.hermes-meet` | `hermes meet …` / `hermes omni-meet …` other than status, transcript, setup or help: joining, speaking or signing in to a meeting from the shell. Use `omni_meet_attend` / `omni_meet_allow_speech` / `omni_meet_allow_chat` (an approved action) | omni_propose kind `action` |
 | `send.applescript` | A message sent by scripting an app (`osascript` naming Mail, Messages, Outlook, Slack, Telegram, WhatsApp, Signal, Discord, or `send`; a script file's content is read off Omni) | message |
+| `send.imessage` | An iMessage or SMS sent with the `imsg` CLI (`imsg send / react / reply / typing / group / create`); `imsg chats` and other reads are not sends. The way: `omni_propose` kind message with the thread note's `blueBubblesChatGuid` as `roomId`, approved in the Omni app or in Comms; with no conversation yet, `{newConversation: {handle}, body}`, approved in the Omni app (skill `omni-messages`) | message |
+| `send.imessage-api` | An iMessage or SMS sent through the local BlueBubbles API (`/api/v1/message/text`, `/attachment`, `/multipart`, `/react`, edit, unsend, `/api/v1/chat/new`) from curl or code | message |
 | `send.shortcuts` | Running a Shortcut (`shortcuts run`), which can send as the owner | message |
 | `send.google-api` | Gmail send/reply/forward, every drafts … send, ANY calendar create/insert/update/patch/import/respond (with or without attendees, review round 4), or a Drive share through Hermes' google-workspace skill (`google_api.py`) — every turn (review round 3). Reads still run. Off Omni the same argument shapes are refused for ANY script an interpreter runs (a copy, a symlink, a renamed file; review round 5). In inline code: `….messages().send(`, `messages.send`, `.drafts().send(`, every `events().insert|patch|update|import_|move|quickAdd(`, `sendUpdates='all'`. | email / calendar-invite |
 | `send.gws-bridge` | Off Omni, any `gws_bridge.py` command that is not one of gws's read forms (`gmail +send`, `gmail users messages send`, `users drafts send`, `calendar +insert`, `calendar events insert` with attendees or without, `drive permissions create` …) — review round 6. The same gws send shapes (`+send`, `+reply`, `+forward`, `+insert`, `messages|drafts send`, `events insert|patch|update|import|move|quickAdd`, `permissions create`) are refused for ANY script an interpreter runs, so a renamed copy is caught when it sends. | email / calendar-invite |
@@ -303,14 +312,14 @@ talk to people and keep their card (`sys.gh-notify`). Connector writes are free
 except comments and replies, which ask (`mcp.untrusted-write`); publishing and
 sharing are `mcp.outward`. Under internal autonomy every OTHER approval-tier row
 runs without a card; `guard_table.OUTWARD_APPROVALS` (`sys.gh-notify`,
-`mcp.untrusted-write`) keep theirs. Before 2026-11-17 autonomy waved them through
+`mcp.untrusted-write`, and `money.purchase`: a purchase is gated like a message) keep theirs. Before 2026-11-17 autonomy waved them through
 too.
 
 ### 2. Secrets — never readable, never printable
 
 | Row | What it catches |
 |---|---|
-| `secret.path` (built in) | Any command or tool that names a credential file or a private store: `.env` files anywhere, SSH and GPG keys, `~/.aws`, `~/.config/gh`, `gog`'s token store, the Keychain files, browser profiles and cookies, `~/.pm2`, `~/.parachute`, Hermes' `config.yaml` / `auth.json` / sessions / `state.db`, the CREDENTIAL files in the repo's `state/` (the Bridge TLS pin `proton-mail-state.json`, Matrix sync state, legacy `pending-approvals`, Buzz `*-identity.json`, anything named token / credential / secret / session / password, in any sub-folder — the rest of `state/` is ordinary agent state since work unblock 2026-10-22, readable and, outside the contained tier, writable; install receipts stay unwritable), Prism's database and `.env`, shell and REPL history files, anything in `OMNI_BRIDGE_SECRET_PATHS`. NOT secrets (work unblock 2026-10-22): the public CA bundles HTTPS needs (`/etc/ssl/cert.pem`, `certifi/cacert.pem`, Homebrew's `ca-certificates` / `openssl@*/cert.pem`, brew's `api/homebrew-N.pem`) and library source named after cookies (`http/cookies.py`, `requests/cookies.py`) |
+| `secret.path` (built in) | Any command or tool that names a credential file or a private store: `.env` files anywhere, SSH and GPG keys, `~/.aws`, `~/.config/gh`, `gog`'s token store, the Keychain files, browser profiles and cookies, `~/.pm2`, `~/.parachute`, Hermes' `config.yaml` / `auth.json` / sessions / `state.db`, the CREDENTIAL files in the repo's `state/` (the Bridge TLS pin `proton-mail-state.json`, Matrix sync state, legacy `pending-approvals`, Buzz `*-identity.json`, anything named token / credential / secret / session / password, in any sub-folder — the rest of `state/` is ordinary agent state since work unblock 2026-10-22, readable and, outside the contained tier, writable; install receipts stay unwritable), Prism's database and `.env`, shell and REPL history files, anything in `OMNI_BRIDGE_SECRET_PATHS`, and browser profiles that can pay (`<workspace>/.browser-profiles/pay-…`, any case, and their session files `~/.agent-browser/**/pay-*`: only an approved `money.purchase` browser line opens them). NOT secrets (work unblock 2026-10-22): the public CA bundles HTTPS needs (`/etc/ssl/cert.pem`, `certifi/cacert.pem`, Homebrew's `ca-certificates` / `openssl@*/cert.pem`, brew's `api/homebrew-N.pem`) and library source named after cookies (`http/cookies.py`, `requests/cookies.py`) |
 | `secret.value` (built in) | Any tool call whose arguments contain the VALUE of a known credential |
 | `secret.keychain` | `security find-…`, `dump-keychain`, `export` |
 | `secret.process-env` | Other processes' environments (`ps e`, `/proc/…/environ`) |
@@ -330,7 +339,8 @@ in any tool result is replaced with `[redacted by omni-bridge]`.
 | Row | What it catches |
 |---|---|
 | `self.files` (built in) | Writing an install receipt under the repo's `state/` (a rollback restores from it), the plugin, anything under Hermes' home, the repo's `hermes/` `scripts/` `launchd/` `config/` `venv/` `.env` `.git/hooks` `.git/config` `.claude/`, `~/Library/LaunchAgents`, shell start-up files, `~/.gitconfig`, `~/.ssh`, `~/.pm2`, the binaries credentialed programs run from (work unblock 2026-10-22, `paths.trusted_binaries`: `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, `~/.local/bin`, and the directory each of `gog`, `gws`, `gh`, `git`, `ssh`, `rsync`, `pm2`, `agent-browser`, `claude`, `node`, `python3`, `hermes` really lives in — also on every non-Omni turn; consequence: `brew install` / `npm -g` cannot link new programs from an Omni turn, the owner runs those), anything in `OMNI_BRIDGE_GUARD_PATHS` |
-| `self.skill-repo` (built in, **every turn**) | A `skill_manage` call whose target resolves outside `~/.hermes/skills`: a skill in the agent repo, in any `skills.external_dirs` entry, or reached through a symlink into either (real paths; a same-named skill anywhere counts, an unreadable external list fails closed). BLOCK on Omni turns even when `tool.skill-manage` is freed, and on every other Hermes turn. Repo skills change only through the repo; lessons go to `memory` or a local skill under `~/.hermes/skills`. |
+| `self.hermes-model` (built in, **every turn**) | A command or code that names Hermes' `/api/model/default` (omni-core-patches: the API-server route that rewrites the default model in Hermes' config). Only Prism calls it, for the owner's tap in the Omni app's Settings → Default Model. Never approvable, autonomy included. The route itself also needs a loopback caller and the API server's key, which no turn can read. |
+| `self.skill-repo` (built in, **every turn**) | A `skill_manage` call whose target resolves outside `~/.hermes/skills`: a skill in the agent repo, in any `skills.external_dirs` entry, or reached through a symlink into either (real paths; a same-named skill anywhere counts, an unreadable external list fails closed). BLOCK on Omni turns even when `tool.skill-manage` is freed, and on every other Hermes turn. Repo skills change only through the repo; lessons go to `memory` or a local skill under `~/.hermes/skills`. Every operation of Hermes v0.23's `{"operations": [...]}` batch is judged (each op names its skill; before 2026-12-08 the guard read only a top-level `name`, so background reviews edited repo skills in place). The refused change is not lost: the guard turns the exact edit into a ship request (`skill_ship.py`, see below). |
 | `self.os-schedule` | Scheduling with the operating system (`crontab`, `at`, `batch`) — use the cronjob tool, which runs under this policy |
 | `self.launchd-env` | Changing the environment services start with (`launchctl setenv` / `unsetenv` / `config`) |
 | `self.sandbox` | Leaving or rewriting the sandbox (`sandbox-exec`, `csrutil`, `spctl`, `tccutil`, `dscl`) |
@@ -338,7 +348,10 @@ in any tool result is replaced with `[redacted by omni-bridge]`.
 | `tool.connections` | Changing Hermes' connections or tool catalog (off Omni turns too, since Hermes v0.23 enables the toolset everywhere) |
 | `meet.upstream` | Hermes' own `meet_join` / `meet_say`. Omni enters meetings only through `omni_meet_*` (docs/omni/meetings.md) |
 
-A `self.files` refusal of a file in the production checkout is not a dead end: Omni changes its own repo in a clone in the workspace and ships it through `scripts/omni_ship.py` (skill `omni-self-improve`). Only a change to `omni_ship.CORE` comes to the owner, as a pull request.
+Omni cannot edit the installed copy of its own code. After a `self.files` refusal it works in a clone in its workspace and shows the owner the change; the owner decides whether to apply it.
+
+A change to a repo skill that is refused (`self.skill-repo`) is kept as a proposal in `~/omni-workspace/.skill-proposals/`
+for the owner. The author's own setup can also test and ship such changes by itself; that part is not in this repository.
 
 ### 4. Trusted readers — run without asking
 
@@ -399,7 +412,8 @@ run from the repo.
 
 | Row | What it catches |
 |---|---|
-| `sys.browser` | Starting a SIGNED-OUT Chrome from the shell: `agent-browser`, `Google Chrome` / `chromium` / `chrome-headless-shell`, `playwright`, `npx playwright …`, `python -m playwright`, or any command prefixed `OMNI_NEEDS=browser ` (a node / python script that drives one). The sandbox additionally gets LaunchServices' lookup (app launching, AppleEvents, the clipboard stay closed), write access to Chrome's crash database (only its own settings and in-flight dumps are readable, never the owner's past reports or profiles), read/write of the agent's profiles under `<workspace>/.browser-profiles/`, and `AGENT_BROWSER_ARGS=--no-sandbox,--disable-crash-reporter,--disable-breakpad` (Chrome's own sandbox cannot nest; pass `--no-sandbox` yourself to a Chrome you start directly). No credential. Internal autonomy runs it without a card |
+| `money.purchase` | A browser that can PAY (owner decision 2026-12-12): any browser line that names a `pay-<site>` profile under `<workspace>/.browser-profiles/` (`--profile`, `--user-data-dir`, `--state`, any path argument, after symlinks), an agent-browser session `pay-…` (`--session`, `AGENT_BROWSER_SESSION`), or an `AGENT_BROWSER_*` value `pay-…`. The owner signs in to the profile himself; it keeps a saved payment method. Outward: keeps its card under internal autonomy (`OUTWARD_APPROVALS`); an approved action that names `money.purchase` (omni_propose kind action: the exact order, address, tip and a maximum total) lets it through during that action's turn only. The line must be agent-browser only (Chrome or Playwright on the profile directly would hand the turn a DevTools port), and agent-browser opens a pay profile only in its own `--session pay-<site>` (else `secret.path`), so the default session never holds it. A pay line runs only the verbs an order needs (`policy.PAY_VERBS_OK`: open, snapshot, click, fill, type, select, check, press, scroll, wait, get, screenshot, close …) with a short list of options; everything that would carry the signed-in session out (`state save`, `cookies`, `storage`, `har`, `trace`, `record`, `auth`), run code in it (`eval`), move files (`download`, `upload`, `pdf`), rewire it (`route`, `connect`, `set`, `network`) or load a saved one (`--state`, `--restore`) is `secret.path`, and so is any verb or option not on the list (review of PR 135, 2026-12-14: `state save` in an approved turn wrote a session file any signed-out browser could load with `--state`). Its sandbox is `sys.browser`'s plus the pay profiles and the session (`sandbox.profile(pay=True)`). For every other command — a signed-out browser's included — the profiles and `~/.agent-browser/**/pay-*` are a secret place: `paths.is_secret` refuses naming them (copy, link, read, Hermes' `browser_*` tools), and the sandbox denies reading, writing or linking them, connecting to the session's socket, the running pay browser's DevTools and stream ports, and renaming the folders that hold them |
+| `sys.browser` | Starting a SIGNED-OUT Chrome from the shell: `agent-browser`, `Google Chrome` / `chromium` / `chrome-headless-shell`, `playwright`, `npx playwright …`, `python -m playwright`, or any command prefixed `OMNI_NEEDS=browser ` (a node / python script that drives one). The sandbox additionally gets LaunchServices' lookup (app launching, AppleEvents, the clipboard stay closed), write access to Chrome's crash database (only its own settings and in-flight dumps are readable, never the owner's past reports or profiles), read/write of the agent's profiles under `<workspace>/.browser-profiles/` (never the `pay-…` ones: `money.purchase`), and `AGENT_BROWSER_ARGS=--no-sandbox,--disable-crash-reporter,--disable-breakpad` (Chrome's own sandbox cannot nest; pass `--no-sandbox` yourself to a Chrome you start directly). No credential. Internal autonomy runs it without a card |
 | `net.program` | A network program in the shell (`curl`, `wget`, `ssh`, `scp`, `rsync`, `nc`, `dig`, `ping`, `docker`, `aws`, `tailscale`, `open` …) — including to a port on this machine. Free only for a plain GET of a host in `OMNI_BRIDGE_EGRESS_ALLOW`, or a port in `OMNI_BRIDGE_LOOPBACK_PORTS` |
 | `net.git-remote` | `git push / clone / remote add / set-url / submodule add` |
 | `net.install` | Installing or downloading software (`pip`, `npm`, `npx`, `brew`, `uv`, `cargo`, `go` …) |
@@ -441,10 +455,12 @@ run from the repo.
 | `meet.attend` | `omni_meet_attend` — Omni attends a meeting (listening only) and its address is added to the invite | approve; grantable; refused off Omni turns (`meet.door`) |
 | `browser.signed-in` | Matches no tool by itself. An approved `action` names it in `grants` to let `browser_*` calls run on an item card's thread while the browser holds sign-ins (otherwise `net.card-thread`) | approve; grantable |
 | `meet.speak` | `omni_meet_allow_speech` — Omni may answer aloud in that meeting when addressed by name | approve; grantable; refused off Omni turns (`meet.door`) |
+| `meet.chat` | `omni_meet_allow_chat` — Omni may answer in that meeting's chat when the owner writes to it there | approve; grantable; refused off Omni turns (`meet.door`) |
 | `meet.say` | `omni_meet_say` — this exact sentence, spoken now in the meeting Omni is in | approve; refused off Omni turns (`meet.door`) |
 | `tool.home` | `ha_call_service` | approve |
 | `tool.kanban` | kanban writes (they start other agent workers) | approve |
-| `mcp.destructive` | An MCP tool that deletes, merges, prunes or changes many records, or manages tokens | approve |
+| `mcp.destructive` | An MCP tool that deletes, merges, prunes or changes many records, or changes the vault schema (`manage-types`, `update-vault`, `promote-tag`, `migrate-field`) | approve |
+| `mcp.vault-keys` | An MCP tool that makes, changes or ends a vault key or token (`manage-keys`, `manage-token`, `mint-token`) | block |
 | `mcp.untrusted-write` | A comment or reply (a name segment `comment` / `reply` / `mention`, not a read) through an MCP server that is not one of Omni's own stores (`OMNI_BRIDGE_MCP_SERVERS`, default `parachute,prism`): it notifies the item's collaborators. Every other connector write is internal work and runs (owner policy 2026-11-16, `policy.mcp_connector_write`): Canva create/edit/generate/resize/upload/export, ClickUp task edits. `remove_background` and `merge_designs` are design work, not deletes (`MCP_NOT_DESTRUCTIVE`). Hermes names MCP tools `mcp_<server>_<tool>`; the server is the longest configured `mcp_servers:` key that prefixes the name (`paths.mcp_server_names`) | approve; refused off Omni turns |
 | `mcp.local-path` (built in) | An MCP tool given a local file by path outside the workspace. The server is another program, outside the sandbox, and would open it itself | approve. A file INSIDE the workspace runs (work unblock 2026-10-22): the server is handed a private copy read inside the sandbox, which nothing can change under it, removed when the call ends |
 | `file.handover` (built in) | A tool that opens a local file itself, when the private copy cannot be made (the file is a secret by then, a folder, or over 64 MB) | refused |
@@ -466,6 +482,68 @@ approvals only when the owner picks them. It is freely allowed for that reason
 (an exact name match), and is offered on Omni turns only (one door offers
 `omni_propose` on every surface; a card belongs to an Omni thread). Off Omni the
 one door lets it pass: it is not an outward send.
+
+`omni_save_media` and `omni_media_to_studio` call Prism's loopback media hooks
+(`POST /api/omni/hooks/media` and `/media/to-studio`, 120 s timeout). Prism does
+the fetching (only from its allowlisted Media Studio origins), so Hermes does no
+egress and sends nothing to anyone. They are classified like `omni_card`:
+freely allowed by exact name (no approval), offered on Omni turns only, and part
+of the `omni` toolset that `platform_toolsets.api_server: [omni-full, omni]`
+already includes. `omni_save_media` returns the inline markdown for the reply;
+`omni_media_to_studio` returns the `library_path` for Media Studio's `image=`.
+
+`omni_comms_photo_to_studio {message_id, index?}` is the same kind of tool for a photo
+someone sent the owner in the turn's own message thread
+(`POST /api/omni/hooks/media/comms-to-studio`, 900 s timeout, returns `library_path`,
+`url`, `sender`, `sent_at`). Same classification: freely allowed by exact name
+(`KNOWN_FREE` and the ALLOW tuple), offered on Omni turns only, sends nothing. **The
+thread id is the turn's own session (`_scope()`), never a model argument**; a turn with
+no scoped thread gets an error and nothing is posted. Prism's reply may carry a `preview` data URL (jpeg/png/webp, 2 MiB max): the tool validates it and saves it as `<hermes home>/cache/images/omni-comms-photo-<sha256[:16]>.<ext>` (0600) and returns `preview_path`, because `vision_analyze` refuses the tailnet `url` but reads that cache; a bad preview is dropped silently.
+
+`omni_save_generated_image {path, title, prompt?, model?}` saves a picture Hermes' own
+`image_generate` made (OpenAI, on the owner's ChatGPT subscription) the same way. It
+opens ONE kind of file: a regular file (not a symlink, opened `O_NOFOLLOW`) directly in
+`<hermes home>/cache/generated/images/` or `<hermes home>/cache/images/`, named like
+Hermes' generated files (`<prefix>_<YYYYMMDD_HHMMSS>_<uuid8>.<ext>`), PNG/JPEG/WebP by its
+bytes, at most 30 MB. Any other path is refused before anything is read. It uploads the
+bytes to Media Studio's `/api/upload` (the origin of `mcp_servers.media-studio.url` in
+`config.yaml`, or `OMNI_MEDIA_STUDIO_URL`; https, or http on loopback only; no redirect,
+no proxy, no token) with `provenance {origin: omni-openai, model, prompt}`, then calls
+`POST /api/omni/hooks/media` with the Studio `/files/` URL, so Prism fetches and saves it
+exactly as for `omni_save_media` (`job_id` `openai:<sha256[:32]>`, so a retry is
+idempotent). It returns the inline markdown and the Studio `library_path`. Same
+classification: freely allowed by exact name, offered on Omni turns only. It sends
+nothing to anyone: the bytes go only to the owner's own Studio and vault. Which model
+makes a picture is prompt guidance: Media Studio by default, OpenAI only when the owner
+asks for it in words.
+
+`omni_save_edit {path, title, notes?}` saves a video Omni edited or assembled itself (for
+example ffmpeg in the terminal from Media Studio clips), which exists only on the agent
+host and so has no Studio URL. Omni writes the final render into ONE folder,
+`edits/` in the default workspace (`~/omni-workspace/edits/`, where the sandboxed terminal may write; the bridge creates it, 0700, when it starts). The tool opens
+only a regular file (not a symlink, opened `O_NOFOLLOW`) directly in that folder, named
+`*.mp4|*.m4v|*.mov|*.webm`, MP4/QuickTime/WebM by its bytes, at most 200 MB; any other
+path is refused before anything is read. It sends the bytes as the raw body of
+`POST /api/omni/hooks/media/upload?title=&job_id=&thread_id=&notes=` (loopback + service
+token, no proxy, no redirect, 900 s), `job_id` `edit:<sha256[:32]>` so a retry is
+idempotent. Prism types the bytes itself, saves an `Omni/Media/` note with a playable
+video block and answers with `[▶ title](/api/attachments/<id>)`, which the Omni app plays
+inline. Same classification: freely allowed by exact name, offered on Omni turns only,
+sends nothing to anyone. The guidance tells Omni to save the finished film this way and
+put it in the reply, and never to attach a final render to a note any other way.
+
+`omni_semantic_search {query, limit?}` searches the owner's vault by meaning: it calls Prism's
+`POST /api/omni/hooks/search/semantic` (loopback + service token, no proxy, no redirect) and returns
+`{results: [{id, path, title, snippet, score}], count, reranked}`, at most 20. Prism runs its hybrid
+search as the Omni owner through its own permission filter (never a trashed note). Read only: it
+sends nothing to anyone and writes nothing, so it is freely allowed by exact name, offered on Omni
+turns only (`_card_available`). Parachute's own vector index is empty, so this is the only semantic
+search Omni has (`docs/omni/linking-and-search-plan.md` § 4). An optional rerank, OFF unless
+`OMNI_SEARCH_RERANK=nemotron`, re-orders the hits by the local decision model
+(`local/nemotron-decision-8b`, LM Studio `/v1/systemone`, one `noul` relevance question per hit):
+only plain http on loopback and a `local/` model, order only (no hit is dropped), any failure keeps
+Prism's order. It has no Work/Personal scope yet: when scope labels go live, a Work-scoped turn must
+not be offered it until the hook takes a scope.
 
 **An item card's thread browses signed out (owner decision 2026-10-22).** A turn
 in a thread that belongs to an item card (asked of the gateway,
@@ -556,6 +634,30 @@ the agent host (below), which the agent cannot write.
 nothing that needs approval can run. It is independent of `OMNI_EXECUTORS`,
 which governs sends.
 
+### Email attachments — the approval covers the bytes (2026-12-07)
+
+An `email` or `email-reply` draft may carry files. The rule is the same as for the text: what
+the owner approves is exactly what is sent, so a file is bound by its content, never by a path.
+
+| Step | Who | What is checked |
+|---|---|---|
+| Name the file | the turn (`omni_propose`, `attachments: [...]`) | Each entry is a full path, an Omni upload id (`u_...`, a file he attached in the app) or the id of a copy Prism already holds (`da_...`). At most 5 files, 18 MB together. |
+| Read it | `attachments.py` in this plugin (not the model) | The path must resolve inside a workspace root or a temporary directory; it is never a credential or private store (`paths.is_secret`, on the name as given, on what it resolves to and on the path of the descriptor that was opened), never a link, never a folder; only document and picture extensions. The file is read once. |
+| Hand it over | plugin to Prism, `POST /api/omni/hooks/draft-attachments` (loopback, service token) | The raw bytes. Prism keeps its own copy (`~/omni-draft-attachments`, 0700), reads the type from the content, and answers `{id, name, mime, size, sha256}`. The file the turn named is not opened again by anything. |
+| Propose | plugin to Prism, `POST /api/omni/hooks/propose` | The draft names the copies by id only. Prism stores the facts it derived itself; the approval digest covers the ordered list. |
+| Review | the owner, in the Omni app | Each file is listed (name, type, size) and opens from Prism's copy. He may remove one, or add one from his own device in the card's Edit sheet (his device uploads it to Prism, which copies it into the same store under the same type and size rules); either makes a new draft with a new digest that he reviews before sending. Only his signed-in device can add this way; a turn still attaches through `omni_propose`. |
+| Approve | Prism | Every copy is hashed again before the approval is claimed. An app build that cannot show the files cannot approve the draft. |
+| Send | `proton_send.py` | One `--attach` value per file (path, sha256, size, name, type), all inside the one-time grant's digest. Each file is opened only inside the store, never through a link, read once, and the bytes that were read are checked and attached. Any difference refuses the send before the grant is used. |
+
+A copy is deleted when its draft is sent or discarded, and kept for seven days after a send that
+failed or a draft sent back for revision, so that a second proposal naming the same `da_...` ids
+sends the same bytes. A turn must say the draft with its attachment is waiting for review; it is
+never "sent".
+
+There is no guard-table row for this: `omni_propose` is the one tool every turn may call, and the
+attachment rules are enforced inside it (`_stage_attachments`) and again by Prism and by the
+sender. A turn cannot reach the hook another way: its shell has no gateway token.
+
 ### Approved actions — approve whenever, and it has what it needs (2026-11-05)
 
 A command card waits ten minutes inside a running turn. Some things the owner asks for are
@@ -567,7 +669,7 @@ place of the Cal.com booking he asked for).
 1. The agent prepares the step (finds the slot, reads the form), then proposes kind `action`:
    `{title, reaches, url?, steps, grants?}`. `steps` holds every value it will enter. `grants`
    names the approval-tier rows the steps need (`tool.browser-act` to type into the page,
-   `sys.browser` to start agent-browser, …). The plugin refuses any id that is not an
+   `sys.browser` to start agent-browser, `money.purchase` to order with a profile that can pay, …). The plugin refuses any id that is not an
    approval-tier row (`guard_table.grantable()`; never a BLOCK row, never `tool.execute-code`)
    and adds `permissions`, the rows' titles, for the card. It stays open 7 days by default.
 2. The card shows What, Reaches, Where, *May, without asking again*, and every step. Approve,
@@ -649,6 +751,7 @@ A policy error on a single call blocks that call (fail closed, tested).
 | `OMNI_BRIDGE_MACH_ALLOW` | — | More system services for contained commands (never the Keychain, clipboard or app-launch ones) |
 | `OMNI_BRIDGE_APPROVAL_WAIT_S` | `600` | How long a card waits |
 | `OMNI_BRIDGE_SETTLE_S` | `8` | Seconds after Hermes starts before the plugin copies Telegram's tool list into `omni-full` and tests itself |
+| `OMNI_BRIDGE_RESETTLE_S` | `30,120` | Seconds after the self-test at which the plugin reads Telegram's tool list again and brings `omni-full` up to it (comma-separated, at most six, each up to 3600; empty = never). For tools a plugin registered after the first copy (2026-12-07: omni-meet loaded late and Omni lacked its seven tools). Only while the self-test stands: withdrawn tools are never put back by this |
 
 None of these can unlock a `block` row.
 

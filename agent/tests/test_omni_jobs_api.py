@@ -60,6 +60,10 @@ class JobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,202)
         while not started.is_set():await asyncio.sleep(0.001)
         task=next(iter(self.adapter._background_tasks))
+        # Let the drain task start and park on the worker first: cancelling a task that has never run
+        # skips its coroutine (and its drain-on-cancel handler) entirely, which is not the case under test.
+        # The worker thread can set `started` before the loop ever yields, so this is not implied above.
+        await asyncio.sleep(0)
         task.cancel();await asyncio.sleep(0.01)
         self.assertEqual(self.adapter._pending_agent_requests,1)
         release.set()

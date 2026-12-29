@@ -920,6 +920,29 @@ final class ThreadModelChoiceTests: XCTestCase {
         XCTAssertNil(model.thread?.modelChoice)
     }
 
+    func testAutoSaysWhichModelTheLastTurnUsed() async {
+        func thread(_ extra: [String: Any]) -> OmniThread { Fixture.decode(Fixture.threadJSON("t1").merging(extra) { $1 }) }
+        let auto: [String: Any] = ["provider": "auto", "model": "Auto"]
+        let went: [String: Any] = ["option": "local", "provider": "lmstudio", "model": "local/qwen4-35b", "reason": "personal", "personal": true, "at": "2026-12-27T00:00:00Z"]
+        service.menu = .success(menu())
+        let model = make()
+        await model.loadModels()
+        func pick(_ extra: [String: Any]) async -> String {
+            service.modelAnswer = .success(thread(extra))
+            await model.chooseModel(claude)
+            return model.modelChipName
+        }
+        var chip = await pick(["modelChoice": auto])
+        XCTAssertEqual(chip, "Auto", "no turn yet, or an older server")
+        chip = await pick(["modelChoice": auto, "autoDecision": went])
+        XCTAssertEqual(chip, "Auto (qwen4-35b)")
+        XCTAssertEqual(model.modelLabel, "Auto, last answer by qwen4-35b")
+        chip = await pick(["modelChoice": ["provider": claude.provider, "model": claude.model], "autoDecision": went])
+        XCTAssertEqual(chip, claude.model, "off Auto, what Auto once chose is not shown")
+        chip = await pick(["modelChoice": auto, "autoDecision": "nonsense"])
+        XCTAssertEqual(chip, "Auto", "a decision the app cannot read never breaks the conversation")
+    }
+
     func testTheChipNamesTheModelAndARefreshFailureKeepsTheList() async {
         service.menu = .success(menu())
         let model = make()

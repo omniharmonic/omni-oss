@@ -255,7 +255,7 @@ FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'server_cards.json'
 class RecipientTests(unittest.TestCase):
     """Final review Important 5: text in an email never widens who a draft goes to."""
     ITEM = {'id': 'mail1', 'revision': 'r1', 'participants': ['sam@example.com', 'owner@example.com'], 'room': ''}
-    CHAT = {'id': 'chat1', 'revision': 'r1', 'participants': ['@kevin:example.org'], 'room': '!hardware:example.org'}
+    CHAT = {'id': 'chat1', 'revision': 'r1', 'participants': ['@robin:example.org'], 'room': '!hardware:example.org'}
 
     def card(self, drafts, recommended='a'):
         options = [{'id': oid, 'label': 'Option ' + oid, 'plan': 'Do ' + oid, 'produces': [d['kind']] if d else ['task'], **({'draft': d} if d else {})}
@@ -1059,6 +1059,25 @@ class ResolveSweepTests(unittest.TestCase):
         with patch.object(relevance, 'build_context', return_value=None):
             _, stats = n.collect(C(), {}, NOW, previous=previous, card_ids=frozenset({'card1'}))
         self.assertEqual(stats['resolvedSourceIds'], ['nudge1'])
+
+    def test_open_card_sources_reads_a_wal_db_without_its_side_files(self):
+        # Same fault as the nightly health check: a mode=ro open of a WAL DB whose -wal/-shm files are gone fails.
+        import omni_nudges as n
+        import sqlite3
+        temp = tempfile.TemporaryDirectory()
+        try:
+            path = Path(temp.name) / 'state.db'
+            db = sqlite3.connect(str(path)); db.execute('PRAGMA journal_mode=WAL')
+            db.execute('CREATE TABLE outbox(id TEXT,payload TEXT,status TEXT,attempts INTEGER)')
+            item = {'decision': {'card': {'x': 1}}, 'event': {'id': 'open1', 'occurred_at': NOW}}
+            db.execute("INSERT INTO outbox VALUES('open1',?,'published',0)", (json.dumps(item),)); db.commit()
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)'); db.close()
+            for suffix in ('-wal', '-shm'): Path(str(path) + suffix).unlink(missing_ok=True)
+            errors = []
+            self.assertEqual([c['sourceId'] for c in n.open_card_sources(path, NOW, errors)], ['open1'])
+            self.assertEqual(errors, [])
+        finally:
+            temp.cleanup()
 
     def test_open_card_sources_fails_soft(self):
         import omni_nudges as n

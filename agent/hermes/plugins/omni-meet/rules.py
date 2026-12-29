@@ -16,7 +16,9 @@ no vault and no calendar (omni_llm, tool-less), so it cannot leak what it was ne
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -25,6 +27,12 @@ import os
 #: Omni's own Google account (the one that joins meetings). Config: OMNI_AGENT_EMAIL. Empty = no
 #: account, so nothing can be added to an invite (fails closed).
 AGENT_EMAIL = os.environ.get("OMNI_AGENT_EMAIL", "").strip().lower()
+#: Every address that is the owner himself (OMNI_OWNER_EMAIL plus OMNI_OWNER_EMAILS). A calendar invite and
+#: Minutes' person records carry whichever one the event used. Also the guest-list test: an invite naming only
+#: these and AGENT_EMAIL invites nobody else (conductor.chat_is_private).
+OWNER_EMAILS = frozenset(a.strip().lower() for a in
+                         [os.environ.get("OMNI_OWNER_EMAIL", ""), *os.environ.get("OMNI_OWNER_EMAILS", "").split(",")]
+                         if a.strip())
 GUEST_NAME = "Omni"
 
 #: Captions spell a spoken "Omni" several ways — on 2026-11-13 Meet wrote the owner's "Omni," as "I'm new."
@@ -38,6 +46,12 @@ FOLLOW_SECONDS = 8
 
 #: A speaker's caption is final once it has not changed for this long (Meet re-emits a growing line).
 SETTLE_SECONDS = 2.5
+#: With the bot's live caption signal (``omni-live.json``: how long each speaker's captions have been
+#: still, and whether any of their words are not in the transcript yet) the fixed wait above is not
+#: needed: a request is ready as soon as its speaker has stopped (still for this long, nothing unsent) —
+#: and not before, however long they keep talking, up to LIVE_MAX_WAIT_SECONDS.
+QUIET_SECONDS = 1.2
+LIVE_MAX_WAIT_SECONDS = 20.0
 #: An address older than this is stale — the conversation has moved on; do not answer it.
 STALE_SECONDS = 45.0
 #: Minimum gap between two spoken replies, and the most replies in one meeting.
@@ -47,6 +61,14 @@ MAX_REPLIES_PER_MEETING = 200
 
 MAX_CHARS = 320
 MAX_SENTENCES = 2
+
+#: A typed chat message addresses Omni with the name itself, whole word: "@omni", "Omni," — typing has
+#: none of the caption misspellings above, and "omnibus" never counts.
+CHAT_ADDRESS_RE = re.compile(r"\bomni\b", re.IGNORECASE)
+#: A chat message older than this when Omni gets to it is not answered (the owner is told instead).
+#: Longer than STALE_SECONDS: a typed message is deliberate and stays on screen, and it may have to wait
+#: for a spoken answer that is still being worked out.
+CHAT_STALE_SECONDS = 120.0
 
 _LINE_RE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\]\s+(.*?):\s(.*)$")
 
@@ -161,9 +183,12 @@ def name_only(text: str) -> bool:
 
 
 def addressed_utterances(captions: Sequence[Caption], own_names: Iterable[str], now_seconds: int,
-                         after_index: int = -1) -> List[Caption]:
+                         after_index: int = -1, live: Optional[Dict[str, Tuple[float, bool]]] = None) -> List[Caption]:
     """Settled utterances, newer than ``after_index``, from someone else, that name Omni.
-    ``now_seconds`` is the current wall clock in seconds since midnight (local), the bot's clock."""
+    ``now_seconds`` is the current wall clock in seconds since midnight (local), the bot's clock.
+    ``live`` is the bot's live caption signal when it is fresh: lower-cased speaker name →
+    (seconds their captions have been still, whether some of their words are not in the transcript yet).
+    A speaker in it is settled exactly when they have stopped; without it the fixed SETTLE_SECONDS applies."""
     names = list(own_names)
     us = utterances(captions)
     last_line_of = {}
@@ -181,13 +206,96 @@ def addressed_utterances(captions: Sequence[Caption], own_names: Iterable[str], 
             elif (now_seconds - u.seconds) % 86400 < FOLLOW_SECONDS:
                 continue        # just the name so far: wait for the question
         latest = last_line_of.get(u.speaker)
+        age = (now_seconds - u.seconds) % 86400
+        info = live.get(u.speaker.strip().lower()) if live else None
+        if info is not None:
+            still, unsent = info
+            # They are still talking (or their last words have not reached the transcript): wait for the
+            # whole request — but not for ever.
+            if (unsent or still < QUIET_SECONDS) and age < LIVE_MAX_WAIT_SECONDS:
+                continue
         # Still growing: the speaker's newest line IS this utterance and it is younger than SETTLE.
-        if latest is not None and latest.index == u.index and (now_seconds - u.seconds) % 86400 < SETTLE_SECONDS:
+        elif latest is not None and latest.index == u.index and age < SETTLE_SECONDS:
             continue
         if (now_seconds - u.seconds) % 86400 > STALE_SECONDS:
             continue
         found.append(u)
     return found
+
+
+def request_text(captions: Sequence[Caption], addressed: Caption, own_names: Iterable[str] = (), limit: int = 600) -> str:
+    """The whole request: the line that named Omni plus what the same speaker went on to say right after
+    it (until someone else speaks). "Omni, I have a question. What is on tomorrow?" is one request."""
+    names = list(own_names)
+    parts = [addressed.text]
+    for u in utterances(captions):
+        if u.index <= addressed.index:
+            continue
+        if u.speaker != addressed.speaker:
+            if is_self(u.speaker, names):
+                continue
+            break
+        if u.text not in parts:
+            parts.append(u.text)
+    return " ".join(parts)[:limit]
+
+
+#: Said while Omni is talking, these stop it. Only a short line, or one that names Omni, counts: a long
+#: sentence that happens to contain "wait" is someone talking, not an order.
+_STOP_RE = re.compile(r"\b(?:stop|hold on|wait|be quiet|quiet|that['’]?s enough|that is enough|enough|never ?mind|"
+                      r"shut up|pause|thank you|thanks|got it)\b", re.IGNORECASE)
+STOP_MAX_WORDS = 6
+
+
+def is_stop(text: str) -> bool:
+    """Whether a caption line tells Omni to stop talking."""
+    t = (text or "").strip()
+    if not t or not _STOP_RE.search(t):
+        return False
+    return len(re.findall(r"[A-Za-z0-9'’]+", t)) <= STOP_MAX_WORDS or bool(ADDRESS_RE.search(t))
+
+
+def stop_requests(captions: Sequence[Caption], own_names: Iterable[str], after_index: int) -> List[Caption]:
+    """Caption lines newer than ``after_index``, not Omni's own, that tell it to stop."""
+    names = list(own_names)
+    return [c for c in captions if c.index > after_index and not is_self(c.speaker, names) and is_stop(c.text)]
+
+
+# ── who is writing to Omni in the meeting chat ──────────────────────────────
+
+@dataclass(frozen=True)
+class ChatMessage:
+    index: int          # line number in chat.jsonl (0-based)
+    ts: float           # when the bot saw it (epoch seconds, the bot's clock)
+    clock: str          # HH:MM:SS, for prompts
+    speaker: str        # the sender's Meet display name ("You" = Omni itself; "" = unreadable)
+    text: str
+    backlog: bool       # already in the chat when Omni opened it: context, never a request
+
+
+def parse_chat(text: str) -> List[ChatMessage]:
+    """chat.jsonl (one ``{ts, sender, text}`` object per line, written by the bot) as messages. A line
+    that is not such an object is skipped; its number is still counted, so indexes are stable."""
+    out: List[ChatMessage] = []
+    for i, line in enumerate((text or "").splitlines()):
+        try:
+            row = json.loads(line)
+            ts, said = float(row["ts"]), str(row["text"]).strip()
+        except (ValueError, TypeError, KeyError):
+            continue
+        if not said:
+            continue
+        out.append(ChatMessage(i, ts, time.strftime("%H:%M:%S", time.localtime(ts)),
+                               str(row.get("sender") or "").strip(), said, row.get("backlog") is True))
+    return out
+
+
+def addressed_chat(messages: Sequence[ChatMessage], own_names: Iterable[str], after_index: int = -1) -> List[ChatMessage]:
+    """Chat messages newer than ``after_index`` that name Omni and are not Omni's own or backlog. Who
+    wrote them and how old they are is the caller's decision (conductor)."""
+    names = list(own_names)
+    return [c for c in messages if c.index > after_index and not c.backlog and not is_self(c.speaker, names)
+            and CHAT_ADDRESS_RE.search(c.text)]
 
 
 # ── the reply model ─────────────────────────────────────────────────────────

@@ -119,9 +119,15 @@ def _nonempty(values: Optional[Sequence[str]]) -> list:
 
 def email_digest(to: Optional[Sequence[str]], cc: Optional[Sequence[str]], subject: Optional[str],
                  reply_to_note: Optional[str], in_reply_to: Optional[str], references: Optional[str],
-                 body: str) -> str:
-    """Digest of a proton_send.py invocation, from its raw argv values and stdin body."""
-    return send_digest("email", [
+                 body: str, attachments: Optional[Sequence[str]] = None) -> str:
+    """Digest of a proton_send.py invocation, from its raw argv values and stdin body.
+
+    `attachments` are the raw `--attach` values, in order, exactly as they stand on argv (each
+    names one file: path, sha256, size, name, type). The field is hashed ONLY when there is at
+    least one, after the body: a message without attachments keeps the digest it always had,
+    and one with attachments can never share a digest with one without.
+    """
+    fields = [
         ("to", _nonempty(to)),
         ("cc", _nonempty(cc)),
         ("subject", subject or None),
@@ -129,7 +135,11 @@ def email_digest(to: Optional[Sequence[str]], cc: Optional[Sequence[str]], subje
         ("in_reply_to", in_reply_to or None),
         ("references", references or None),
         ("body", body),
-    ])
+    ]  # type: list
+    attach = _nonempty(attachments)
+    if attach:
+        fields.append(("attachments", attach))
+    return send_digest("email", fields)
 
 
 def tweet_digest(text: str) -> str:

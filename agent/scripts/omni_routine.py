@@ -27,7 +27,7 @@ import os
 OWNER_TZ = os.environ.get("OMNI_TIMEZONE", "").strip() or "UTC"  # config: the owner's IANA timezone (identity owner.timezone)
 
 ROUTINE_PATH = "/api/omni/hooks/routine"
-ROUTINES = ("morning", "evening", "tweet")
+ROUTINES = ("morning", "evening", "tweet", "scan")
 TZ = ZoneInfo(OWNER_TZ)
 MAX_BODY = 20000
 RETRY_DELAYS = (2.0, 5.0)

@@ -9,16 +9,25 @@ from zoneinfo import ZoneInfo
 OWNER_TZ = os.environ.get("OMNI_TIMEZONE", "").strip() or "UTC"  # config: the owner's IANA timezone (identity owner.timezone)
 
 
-# Non-routine runs are spread across the day: at most 2 per local hour, 20 per day. Routine families (tweet,
+# Non-routine runs are spread across the day: at most 2 per Denver hour. The daily limit covers all 13 hours the
+# engine works (8:00 to 20:59): at 20 it ran out soon after 17:00 every day and evening messages waited until morning. Routine families (tweet,
 # nightly-review, ...) have their own small daily cap. The morning/evening briefings are owned by the Telegram
 # composers (6422b38) and hold no slots.
 NONROUTINE_HOURLY_LIMIT = 2
-NONROUTINE_DAILY_LIMIT = 20
+NONROUTINE_DAILY_LIMIT = 26
 ROUTINE_DAILY_LIMIT = 2
 # The only routine families with an ordinary daily slot. A stray morning/evening (composer-owned) or any other
 # routine run gets none, so it can never take the tweet's slot.
 BUDGETED_ROUTINES = ('tweet', 'nightly-review')
 URGENT_DAILY_LIMIT = 2
+#: Newest first is right for a fresh queue, but starved older items (eight waited five days, 2026-12-28).
+WAITED_MS = 6 * 3600000
+
+def fair_order(rows, now):
+    """The usual order, with the two items that have waited longest (over WAITED_MS) moved up behind the first."""
+    old = sorted((r for r in rows[1:] if r['ready'] <= now - WAITED_MS), key=lambda r: r['ready'])[:2]
+    keys = {r['key'] for r in old}
+    return rows[:1] + old + [r for r in rows[1:] if r['key'] not in keys]
 
 def key(event):
     return hashlib.sha256(json.dumps([event['id'], event['revision'], event.get('boundary', '')]).encode()).hexdigest()
@@ -127,8 +136,8 @@ class State:
         return wid
 
     def preflight_events(self, now, boundary=None):
-        rows=self.db.execute("SELECT payload FROM queue WHERE status='queued' AND ready<=? AND attempts<3 AND source NOT IN (SELECT name FROM sources WHERE health<>'healthy') AND (? IS NULL OR json_extract(payload,'$.boundary')=?) ORDER BY CASE WHEN json_extract(payload,'$.urgent')=1 THEN 0 ELSE 1 END, COALESCE(json_extract(payload,'$.deadline'),9223372036854775807), COALESCE(json_extract(payload,'$.score'),0) DESC, json_extract(payload,'$.occurred_at') DESC,ready,key",(now,boundary,boundary)).fetchall()
-        events=[json.loads(row['payload']) for row in rows]
+        rows=self.db.execute("SELECT key,ready,payload FROM queue WHERE status='queued' AND ready<=? AND attempts<3 AND source NOT IN (SELECT name FROM sources WHERE health<>'healthy') AND (? IS NULL OR json_extract(payload,'$.boundary')=?) ORDER BY CASE WHEN json_extract(payload,'$.urgent')=1 THEN 0 ELSE 1 END, COALESCE(json_extract(payload,'$.deadline'),9223372036854775807), COALESCE(json_extract(payload,'$.score'),0) DESC, json_extract(payload,'$.occurred_at') DESC,ready,key",(now,boundary,boundary)).fetchall()
+        events=[json.loads(row['payload']) for row in fair_order(rows,now)]
         if boundary is None:
             for watch in self.db.execute("SELECT * FROM watchers WHERE status='waiting' AND kind='time' AND at<=?",(now,)):
                 row=self.db.execute('SELECT payload FROM evidence WHERE id=? AND revision=?',(watch['source_id'],watch['revision'])).fetchone()
@@ -187,7 +196,7 @@ class State:
             selected = []
             packet_chars = 0
             selected_ids = set()
-            for row in rows:
+            for row in fair_order(rows, now):
                 event = json.loads(row['payload'])
                 urgent = event.get('urgent') is True and isinstance(event.get('deadline'), (int, float)) and now <= event['deadline'] <= now + 3600000
                 if event['id'] in selected_ids: continue
@@ -253,10 +262,14 @@ class State:
     def scheduling_counts(self, since=0):
         return {r[0]: r[1] for r in self.db.execute('SELECT kind,count(*) FROM scheduling_log WHERE at>=? GROUP BY kind', (since,))}
 
-    def finish(self, run, status, result=None, usage=None):
+    def finish(self, run, status, result=None, usage=None, outage=False):
+        """`outage`: no model could be asked. The run leaves the budget and its items get their try back."""
         self.db.execute('BEGIN IMMEDIATE')
         try:
             self.db.execute('UPDATE runs SET status=?,result=?,usage=? WHERE id=?', (status, json.dumps(result), json.dumps(usage), run))
+            if outage:
+                self.db.execute("UPDATE runs SET bucket='outage' WHERE id=?", (run,))
+                self.db.execute("UPDATE queue SET attempts=max(0,attempts-1) WHERE run=? AND status='running'", (run,))
             if status == 'done' and result and result.get('mode') == 'live':
                 for decision in result.get('decisions', []):
                     event = next(e for e in result['events'] if e['id'] == decision['sourceId'])

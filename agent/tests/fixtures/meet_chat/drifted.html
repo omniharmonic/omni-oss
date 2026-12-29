@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Meet (reconstruction, renamed)</title></head>
+<body>
+<div class="toolbar">
+  <button aria-label="Leave call">Leave</button>
+  <div role="button" aria-label="Chat (2 new)" aria-pressed="true">Chat</div>
+</div>
+<section data-panel-id="2">
+  <div data-test-list>
+    <div class="group" data-sender-name="Test Owner">
+      <div data-message-id="msg-a"><span dir="auto">@omni the renamed page still works</span></div>
+    </div>
+    <div class="group">
+      <div class="hdr"><span data-sender-name="Guest Person"></span></div>
+      <div data-message-id="msg-b"><span dir="auto">a guest writes</span></div>
+    </div>
+  </div>
+  <div class="compose">
+    <div role="textbox" contenteditable="true" aria-label="Message everyone" data-test-box></div>
+    <div role="button" aria-label="Send" data-test-send>Send</div>
+  </div>
+</section>
+
+<script>
+  const box = document.querySelector('[data-test-box]');
+  const list = document.querySelector('[data-test-list]');
+  let n = 100;
+  function post() {
+    const text = (box.value !== undefined ? box.value : box.innerText).trim();
+    if (!text) return;
+    const group = document.createElement('div');
+    group.innerHTML = '<div class="hdr"><span data-sender-name="You">You</span><span class="t">now</span></div>' +
+      '<div data-message-id="spaces/TEST/messages/' + (++n) + '"><div dir="auto"></div></div>';
+    group.querySelector('[data-message-id] > div').textContent = text;
+    list.appendChild(group);
+    if (box.value !== undefined) box.value = ''; else box.innerText = '';
+    window.__sent = (window.__sent || []).concat([text]);
+  }
+  box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && false) { e.preventDefault(); post(); } });
+  const send = document.querySelector('[data-test-send]');
+  if (send) send.addEventListener('click', post);
+</script>
+</body></html>

@@ -147,13 +147,24 @@ public final class ThreadModel {
     /// What this conversation uses: its chosen model, else the agent's default.
     public var modelLabel: String {
         if let choice = thread?.modelChoice {
+            if let used = autoUsed { return "\(choice.model), last answer by \(used)" }
             return modelMenu?.models.first(where: { $0.choice == choice })?.displayName ?? choice.model
         }
         return modelMenu?.hermesDefault.map { "Default (\($0.model))" } ?? "Default"
     }
 
+    /// On Auto, the model its last turn ran on, by its short name ("qwen4-35b", not "maker/qwen4-35b").
+    private var autoUsed: String? {
+        guard thread?.modelChoice?.provider == "auto", let used = thread?.autoDecision?.model else { return nil }
+        return used.split(separator: "/").last.map(String.init) ?? used
+    }
+
     /// The chip under the message box: the chosen model's own name, else the default's wording.
-    public var modelChipName: String { thread?.modelChoice?.model ?? modelLabel }
+    /// On Auto also the model of the last turn: "Auto (claude-opus-5-6)".
+    public var modelChipName: String {
+        guard let choice = thread?.modelChoice else { return modelLabel }
+        return autoUsed.map { "\(choice.model) (\($0))" } ?? choice.model
+    }
 
     /// Read the picker's list: when the thread opens, and again when the app comes back to the
     /// front. A server without it (or an error on the first read) simply offers no picker; an

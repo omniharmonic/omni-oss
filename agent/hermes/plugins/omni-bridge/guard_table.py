@@ -35,7 +35,12 @@ from typing import Optional, Pattern, Sequence, Tuple
 BLOCK, APPROVE, READER = "block", "approve", "reader"
 
 _NOTIFY = "That notifies another person: draft it with omni_propose (kind message) so the owner approves it first."
-PROPOSE = ("Draft it with omni_propose instead: The owner sees the exact draft in the Omni app and "
+#: The one way an iMessage/SMS leaves (shared by every refusal of another way).
+IMESSAGE = ("An iMessage or SMS is drafted with omni_propose kind message: roomId is the blueBubblesChatGuid of that "
+             "person's message-thread note, body the exact text; the owner approves it in the Omni app or in Comms. No conversation "
+             "with that person yet: payload {newConversation: {handle}, body} with the number or address from their person "
+             "note or from the owner (skill omni-messages).")
+PROPOSE = ("Draft it with omni_propose instead: the owner sees the exact draft in the Omni app and "
            "nothing leaves until he approves it there.")
 
 
@@ -141,12 +146,21 @@ SENDS: Tuple[Rule, ...] = (
          "hermes send delivers with the gateway's tokens to anyone. Draft it with omni_propose (kind message).",
          prog=("hermes", "hermes-agent"), args=r"^\s*(?:-{1,2}[\w-]+(?:=\S+|\s+[^-\s]\S*)?\s+)*send\b", propose="message"),
     Rule("send.hermes-meet", BLOCK, "Join, speak in or sign in to a meeting from the shell (hermes meet / omni-meet)",
-         "Meetings go through omni_meet_attend / omni_meet_allow_speech, each approved by the owner in the Omni app: "
-         "omni_propose kind action with grants meet.attend (and meet.speak).",
+         "Meetings go through omni_meet_attend / omni_meet_allow_speech / omni_meet_allow_chat, each approved by "
+         "the owner in the Omni app: omni_propose kind action with grants meet.attend (and meet.speak, meet.chat).",
          prog=("hermes", "hermes-agent"), propose="action",
          args=r"^\s*(?:-{1,2}[\w-]+(?:=\S+|\s+[^-\s]\S*)?\s+)*(?:omni-)?meet\s+(?:-{1,2}[\w-]+\s+)*(?!(?:status|transcript|setup|help)\b)[a-z]"),
+    Rule("send.imessage", BLOCK, "An iMessage or SMS sent with the imsg CLI",
+         "imsg sends as the owner from his own number with no approval. " + IMESSAGE,
+         prog=("imsg",), args=r"^\s*(?:-{1,2}[\w-]+(?:=\S+|\s+[^-\s]\S*)?\s+)*(send|react|reply|typing|group|create)\b",
+         propose="message"),
+    Rule("send.imessage-api", BLOCK, "An iMessage or SMS sent through the BlueBubbles API",
+         "The BlueBubbles API sends as the owner from his own number with no approval. " + IMESSAGE,
+         text=r"/api/v1/(message/(text|attachment|multipart|react|[^\s/]+/(edit|unsend))|chat/new)\b",
+         propose="message"),
     Rule("send.applescript", BLOCK, "A message sent by scripting an app (osascript: Mail, Messages, Outlook, Slack, Telegram, WhatsApp …)",
-         "Scripting a signed-in app sends as the owner with no approval. Draft it with omni_propose.",
+         "Scripting a signed-in app sends as the owner with no approval. Draft it with omni_propose (kind email, or kind message "
+         "for a chat). " + IMESSAGE,
          prog=("osascript",),
          args=r"\bapplication\s*\(?\s*[\"']?(Mail|Messages|Microsoft Outlook|Outlook|Slack|Telegram|WhatsApp|Signal|Discord|Spark|Airmail)\b|\bsend\b",
          text=r"\bapplication\s*\(?\s*[\"']?(Mail|Messages|Microsoft Outlook|Outlook|Slack|Telegram|WhatsApp|Signal|Discord|Spark|Airmail)\b",
@@ -342,6 +356,16 @@ BROWSER_PROGS = ("agent-browser", "playwright", "chromium", "chromium-browser", 
 AGENT_PROGS = ("hermes", "claude", "codex", "gemini", "aider", "opencode", "goose", "buzz-acp", "hermes-acp", "claude-agent-acp")
 
 APPROVALS: Tuple[Rule, ...] = (
+    # ── a. money: a browser profile that can pay (owner decision 2026-12-12) ──
+    # A `pay-<site>` profile under <workspace>/.browser-profiles/ is one the owner signed in to himself, with a
+    # saved payment method. A browser line that names one — its path (--profile, --user-data-dir, --state …),
+    # or an agent-browser session `pay-…` (--session, AGENT_BROWSER_SESSION) — is this row
+    # (policy._pay_browser). OUTWARD: internal autonomy never frees it; an approved action that names
+    # money.purchase lets it through during that action's turn only. Everything else keeps the profile and its
+    # session out of reach: paths.is_secret, and the sandbox (sandbox.profile(pay=False)).
+    Rule("money.purchase", APPROVE, "Use a browser that can pay (a signed-in shopping profile: Grubhub …)",
+         "This profile has a saved payment method; anything done in it can spend the owner's money.",
+         prog=BROWSER_PROGS, browser=True),
     # ── b. a signed-out browser started from the shell (work unblock 2) ──
     Rule("sys.browser", APPROVE, "Start a signed-out Chrome from the shell (agent-browser, Chrome, Chromium, Playwright)",
          "Starts a browser that reaches the web. It is signed out: a fresh profile, or one kept in the workspace.",
@@ -432,9 +456,10 @@ class ToolRule:
 
 
 #: Meetings (owner decision 2026-11-12, docs/omni/meetings.md): Omni attends a meeting only after
-#: The owner approves attending it, and speaks in it only after he separately approves speaking.
+#: the owner approves attending it, speaks in it only after he separately approves speaking, and writes
+#: in its chat only after he separately approves chat replies (2026-12-07).
 #: The omni-meet plugin's tools are the only way in; Hermes' own google_meet tools never run.
-MEET_DOOR_TOOLS = ("omni_meet_attend", "omni_meet_allow_speech", "omni_meet_say")
+MEET_DOOR_TOOLS = ("omni_meet_attend", "omni_meet_allow_speech", "omni_meet_allow_chat", "omni_meet_say")
 
 TOOLS: Tuple[ToolRule, ...] = (
     ToolRule("tool.send-message", BLOCK, "Hermes' own send_message to anyone but the owner's own chat",
@@ -448,8 +473,9 @@ TOOLS: Tuple[ToolRule, ...] = (
              "The owner answers in the chat.",
              ("clarify",)),
     ToolRule("meet.upstream", BLOCK, "Hermes' own Google Meet tools (meet_join / meet_say)",
-             "Omni joins and speaks in meetings only through omni_meet_attend / omni_meet_allow_speech, "
-             "each approved by the owner in the Omni app. Propose an action with grants meet.attend (and meet.speak).",
+             "Omni joins, speaks and writes in meetings only through omni_meet_attend / omni_meet_allow_speech / "
+             "omni_meet_allow_chat, each approved by the owner in the Omni app. Propose an action with grants "
+             "meet.attend (and meet.speak, meet.chat).",
              ("meet_join", "meet_say")),
     ToolRule("meet.attend", APPROVE, "Send Omni to a meeting (its address is added to the invite)",
              "Everyone in the meeting will see Omni join as a participant, and the other guests will see it on the "
@@ -459,6 +485,10 @@ TOOLS: Tuple[ToolRule, ...] = (
              "Omni will answer out loud, under the meeting rules (only when addressed by name, two sentences, "
              "nothing private), and every line it says is sent to the owner.",
              ("omni_meet_allow_speech",)),
+    ToolRule("meet.chat", APPROVE, "Let Omni answer in a meeting's chat when the owner writes to it there",
+             "Everyone in the meeting can read what Omni writes in the chat. It answers only the owner's chat messages "
+             "that name Omni, in plain text with nothing private, and every reply it writes is sent to the owner.",
+             ("omni_meet_allow_chat",)),
     ToolRule("meet.say", APPROVE, "Say this exact sentence aloud in the meeting",
              "Everyone in the meeting will hear it.",
              ("omni_meet_say",)),
@@ -503,7 +533,11 @@ MCP_OUTWARD = r"(send|post_|post-|tweet|publish|transfer|pay|invite|email|share|
 #: (`get_email`, `list_payment_intents`) — unless a later name segment is an unmistakable send verb.
 MCP_READ_LEAD = r"^(get|list|search|read|query|find|fetch|describe|count|view|show|lookup|retrieve)([-_]|$)"
 MCP_SEND_SEGMENT = r"(^|[-_])(send|publish|tweet|broadcast|invite|notify|transfer|dispatch|forward|reply|post|share)([-_]|$)"
-MCP_DESTRUCTIVE = r"(delete|remove|prune|merge|purge|drop|bulk|batch|rename-tag|rename_tag|delete-tag|delete_tag|manage-token|manage_token|revoke|mint|grant)"
+MCP_DESTRUCTIVE = r"(delete|remove|prune|merge|purge|drop|bulk|batch|rename-tag|rename_tag|delete-tag|delete_tag|manage-token|manage_token|revoke|mint|grant|manage-types|manage_types|update-vault|update_vault|promote-tag|promote_tag|migrate-field|migrate_field)"
+#: Parachute (0.9) key and token management: making, widening or ending a vault credential. Like the shell's
+#: secret.token-mint, never from an Omni conversation; the scope split (docs/omni/scope-plan) rests on who
+#: holds which key, so no turn may mint, widen or revoke one, whatever the autonomy setting.
+MCP_KEYS = r"(^|[-_])(manage[-_]keys?|manage[-_]tokens?|mint[-_](token|key)s?)([-_]|$)"
 #: Names the destructive pattern catches that only make new content (an image without its background,
 #: a new design merged from others): ordinary design work, not deleting records.
 MCP_NOT_DESTRUCTIVE = r"(^|[-_])(remove[-_]background|merge[-_]designs?)([-_]|$)"
@@ -513,6 +547,8 @@ MCP_RULES = (
      "Deletes or changes many records at once."),
     ("mcp.untrusted-write", APPROVE, "A write through an MCP server Omni does not treat as its own vault",
      "This server is not one of Omni's own stores; its writes may notify other people."),
+    ("mcp.vault-keys", BLOCK, "Make, change or end a vault key or token through MCP",
+     "Vault keys decide which model can read what; only the owner manages them, outside a conversation."),
 )
 
 ALL_SHELL: Tuple[Rule, ...] = SENDS + SECRETS + SELF + READERS + APPROVALS
@@ -535,9 +571,10 @@ def all_rule_ids() -> Sequence[str]:
 #: sends, secrets and the guard itself have no "allow" at all.
 NOT_GRANTABLE = ("tool.execute-code",)
 
-#: APPROVE rows that reach other PEOPLE. Internal autonomy (OMNI_BRIDGE_AUTONOMY=internal) runs every
-#: other approval-tier call without a card; these keep their card (owner rule: only outbound is gated).
-OUTWARD_APPROVALS = frozenset({"mcp.untrusted-write", "sys.gh-notify"})
+#: APPROVE rows that reach other PEOPLE, or spend the owner's money. Internal autonomy (OMNI_BRIDGE_AUTONOMY=internal)
+#: runs every other approval-tier call without a card; these keep their card (owner rule: only outbound is gated,
+#: and a purchase is gated exactly like an outbound message).
+OUTWARD_APPROVALS = frozenset({"mcp.untrusted-write", "sys.gh-notify", "money.purchase"})
 
 
 def grantable() -> "dict":

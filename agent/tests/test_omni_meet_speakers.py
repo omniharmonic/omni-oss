@@ -118,6 +118,25 @@ class Names(unittest.TestCase):
                          [("Alex Morgan", "owner@example.com"), ("Ana Lima", "ana.lima@example.com"),
                           ("Dana Ruiz", "dana@example.com"), ("Dan Ko", "dan.ko@example.com")])
 
+    def test_every_owner_address_is_the_owner_not_a_second_candidate(self):
+        owner = dict(OWNER, emails=["owner@example.com", "old-owner@example.org"])
+        people = speakers.attendee_candidates([{"email": "old-owner@example.org"}, {"email": "Owner@Example.com"},
+                                               {"email": "ana.lima@example.com"}], owner)
+        self.assertEqual([(p["name"], p["email"]) for p in people],
+                         [("Alex Morgan", "owner@example.com"), ("Ana Lima", "ana.lima@example.com")])
+
+    def test_as_owner_gives_one_identity(self):
+        owner = dict(OWNER, emails=["old-owner@example.org"])
+        self.assertEqual(speakers.as_owner({"name": "Owner", "email": "old-owner@example.org"}, owner),
+                         {"name": "Alex Morgan", "email": "owner@example.com"})
+        self.assertEqual(speakers.as_owner({"name": "Owner", "email": "OWNER@example.com"}, owner),
+                         {"name": "Alex Morgan", "email": "owner@example.com"})
+        self.assertEqual(speakers.as_owner({"name": "alex  morgan"}, owner),
+                         {"name": "Alex Morgan", "email": "owner@example.com"})
+        for other in ({"name": "the owner"}, {"name": "Ana Lima", "email": "ana.lima@example.com"},
+                      {"name": "Alex Morgan", "email": "someone@example.com"}, None):
+            self.assertEqual(speakers.as_owner(other, owner), other)
+
     def test_link_full_name_first_name_and_owner_aliases(self):
         link = lambda n: (speakers.link_name(n, self.people, OWNER) or {}).get("email")
         self.assertEqual(link("ana lima"), "ana.lima@example.com")
@@ -367,12 +386,47 @@ class Body(unittest.TestCase):
         self.assertEqual(b["candidates"], [{"name": "Ana", "email": "a@example.com"}])
         x = [r for r in b["rows"] if r["id"] == "c-x"][0]
         self.assertEqual((x["hasClip"], x["clip"]), (True, clip))
-        allowed = {"id", "label", "seconds", "kind", "confidence", "guess", "reasons", "quote", "hasClip", "clip"}
+        allowed = {"id", "label", "seconds", "kind", "confidence", "guess", "reasons", "quote", "hasClip", "clip", "voice"}
         for r in b["rows"]:
             self.assertLessEqual(set(r), allowed)
             self.assertLessEqual(len(r["reasons"]), 3)
         auto_only = [r for r in rows if r["kind"] == "auto"]
         self.assertEqual(speakers.review_body("k", "t", START, auto_only, [])["status"], "done")
+
+    def test_voice_match_and_candidate_sources(self):
+        """2026-12-08 (the review as an extension of Minutes): Minutes' remembered-voice match rides on the
+        row as {name, email?, score} (never a voice print), and every candidate says where it came from,
+        so the app can offer the owner and the invitees first."""
+        plan = speakers.plan([("m1", meeting_get())], meeting_captions(), ATTENDEES, OWNER, OWN)
+        b = speakers.review_body("k", "Partner sync", START, plan["rows"], plan["candidates"])
+        voiced = [r for r in b["rows"] if "voice" in r]
+        self.assertEqual(len(voiced), 1, "only the cluster Minutes matched by voice")
+        self.assertEqual(voiced[0]["voice"]["score"], 0.9)
+        self.assertLessEqual(set(voiced[0]["voice"]), {"name", "email", "score"})
+        self.assertFalse(any(x.startswith("Voice matches ") for x in voiced[0]["reasons"]), "not said twice")
+        sources = [c.get("source") for c in b["candidates"]]
+        self.assertEqual(sources[0], "owner")
+        self.assertTrue(set(sources) <= set(speakers.CANDIDATE_SOURCES), sources)
+        invited = [c for c in b["candidates"] if c.get("source") in ("owner", "attendee")]
+        self.assertEqual(b["candidates"][:len(invited)], invited, "invitees come first")
+
+    def test_candidate_sources_through_dedup(self):
+        people = speakers.attendee_candidates([{"email": "pat.q@example.com"}], OWNER)
+        c = speakers.candidates(people, [{"name": "Pat Quill", "email": "pat.q@example.com"}, {"name": "Sam", "email": None}],
+                                [{"name": "Rae Voss", "email": None, "confidence": 0.7}])
+        self.assertEqual([x.get("source") for x in c], ["owner", "attendee", "caption", "voice"])
+        self.assertEqual(c[1]["name"], "Pat Quill", "the caption spelling, still an attendee")
+        self.assertEqual(speakers.candidate_of({"name": "X", "source": "linkedin"}), {"name": "X"}, "unknown source dropped")
+
+    def test_voice_of(self):
+        v = speakers.voice_of
+        self.assertIsNone(v(None))
+        self.assertIsNone(v({"name": "", "confidence": 0.9}))
+        self.assertEqual(v({"name": "Pat", "email": "PAT@example.com", "confidence": 1.7}),
+                         {"name": "Pat", "email": "pat@example.com", "score": 1.0})
+        self.assertEqual(v({"name": "Pat", "confidence": -0.2})["score"], 0.0)
+        self.assertIsNone(v({"name": "Pat", "confidence": float("nan")}))
+        self.assertIsNone(v({"name": "Pat", "confidence": "high"}))
 
     def test_answers(self):
         row = {"guess": {"name": "Ana Lima", "email": "ana.lima@example.com"}}
@@ -662,6 +716,16 @@ class Naming(unittest.TestCase):
         self.tick(30)
         self.assertEqual(self.n()["stage"], "review")
 
+    def test_owner_is_named_owner_name_in_minutes_whatever_address_or_spelling(self):
+        guesses = [{"name": "Made From The Address", "email": e} for e in sorted(rules.OWNER_EMAILS)]
+        guesses.append({"name": "Owner", "email": "owner@example.com"})
+        for guess in guesses:
+            self.assertTrue(self.c._naming_assign("m1", "c-ben", guess, False))
+        self.assertEqual(self.mm.named("assign"),
+                         [("assign", "m1", "c-ben", "Alex Morgan", "owner@example.com", False)] * len(guesses))
+        self.assertTrue(self.c._naming_assign("m1", "c-ana", {"name": "Ana Lima", "email": "ana.lima@example.com"}, False))
+        self.assertEqual(self.mm.named("assign")[-1], ("assign", "m1", "c-ana", "Ana Lima", "ana.lima@example.com", False))
+
     def test_waits_for_processing_polling_at_most_every_30_s(self):
         for _ in range(20):                                                 # one minute of 3 s ticks
             self.tick(3)
@@ -796,6 +860,37 @@ class Naming(unittest.TestCase):
         self.assertEqual(self.mm.named("assign")[-1][2:4], ("c-ana", "Ana Souza"))
         self.assertEqual(self.prism.closes, [], "already done")
 
+    def test_a_review_that_asks_is_announced_once_on_his_telegram_with_its_link(self):
+        self.posted()
+        notes = [t for t in self.sent if "omni://speakers/" in t]
+        self.assertEqual(notes, [conductor.review_notice("Partner sync", "sr_0001")])
+        self.assertIn("omni://speakers/sr_0001", notes[0])
+        for name in ("Sam", "Ana", "Lima"):                  # no participant's name, no transcript
+            self.assertNotIn(name, notes[0])
+        self.c = self.conductor()                           # a restart and more ticks: still one
+        for _ in range(5):
+            self.tick(30)
+        self.assertEqual(len([t for t in self.sent if "omni://speakers/" in t]), 1)
+
+    def test_a_review_that_asks_nothing_is_not_announced(self):
+        self.mm.meetings["m1"]["clusters"] = self.mm.meetings["m1"]["clusters"][:2]
+        self.posted()
+        self.assertEqual(self.prism.posts[0]["status"], "done")
+        self.assertFalse([t for t in self.sent if "omni://speakers/" in t])
+
+    def test_a_review_reposted_after_a_lost_answer_is_announced_once(self):
+        self.prism.down = True
+        self.tick()
+        self.ready()
+        self.prism.down = False
+        real = self.prism.post
+        with patch.object(hooks, "post_review", lambda b: (real(b), (0, None))[1]):
+            self.tick(30)                                   # Prism stored it; Omni never heard the 201
+        self.assertFalse([t for t in self.sent if "omni://speakers/" in t])
+        self.tick(30)                                       # the re-POST answers 200 with the same id
+        self.assertEqual([t for t in self.sent if "omni://speakers/" in t],
+                         [conductor.review_notice("Partner sync", "sr_0001")])
+
     def test_learn_refused_is_retried_without_learning(self):
         self.mm.fail["assign"] = [minutes.MinutesError("bad_request", "cannot learn")]
         self.posted()
@@ -924,6 +1019,15 @@ class CalendarNames(unittest.TestCase):
         m = {"attendees": ev["attendees"], "attendee_names": ev["attendee_names"]}
         self.assertEqual(conductor._attendees(m), [{"email": "ana.lima@example.com", "name": "Ana Lima"},
                                                    {"email": "dana@example.com"}])
+
+
+    def test_owners_addresses_always_carry_his_name(self):
+        mine = sorted(rules.OWNER_EMAILS)
+        with patch.dict(os.environ, {"OMNI_MEET_OWNER_NAMES": ""}):
+            m = {"attendees": mine + ["dana@example.com", rules.AGENT_EMAIL],
+                 "attendee_names": {mine[0]: "Made From The Address"}}
+            self.assertEqual(conductor._attendees(m), [{"email": e, "name": "Alex Morgan"} for e in mine]
+                             + [{"email": "dana@example.com"}])
 
 
 class PrismRules(unittest.TestCase):

@@ -3,7 +3,8 @@
 apply_tag_schemas — the schema-bridge (handoff 2026-06-02 §4).
 
 Parses the canonical tag schemas out of `docs/tag-schemas.md` and declares them
-in Parachute via `update-tag` (PUT /vault/{vault}/api/tags/{name}). Enforces the
+in Parachute via `update-tag` (PUT /vault/{vault}/api/tags/{name}; /api/types/{name}
+on Parachute 0.9, where fields live on types). Enforces the
 two Parachute 0.5.x schema rules before writing anything:
 
   1. Only `string` / `integer` / `boolean` fields may be `indexed: true`.
@@ -98,7 +99,11 @@ def validate(schemas: dict[str, dict]) -> list[str]:
 
 
 def _declared_fields(client: ParachuteClient) -> dict[str, dict]:
-    """Map tag -> currently-declared fields dict, from the live vault."""
+    """Map tag -> currently-declared fields dict, from the live vault.
+
+    On Parachute 0.9 declared fields live on types, which /api/tags no longer lists;
+    `list_tags` merges /api/types in, and `update_tag` writes to /api/types, so the merge
+    base and the writes are the same on 0.7.9 and 0.9 (scope plan M3, A2)."""
     out: dict[str, dict] = {}
     try:
         for t in client.list_tags(include_schema=True):

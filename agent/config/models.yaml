@@ -1,0 +1,22 @@
+# Which model does which job: read by scripts/omni_llm.py on every call. Edits take effect at once.
+#
+# A job lists one or more routes, tried in order. Ships LOCAL ONLY: these jobs read the owner's messages and
+# meetings, so nothing goes to a hosted model until you add a route that does. A job with no working route
+# fails with a reason; it never returns an empty answer.
+providers:
+  # Any OpenAI-compatible server. Plain http only on loopback; a remote server must be https.
+  local:
+    backend: openai-compatible
+    base_url: http://127.0.0.1:1234/v1        # LM Studio's default; Ollama: http://127.0.0.1:11434/v1
+  # Claude Code's CLI, run with no tools and a secret-free environment. Unused until a job names it.
+  claude:
+    backend: claude-cli
+
+jobs:
+  # The privacy review of what Omni is about to say or type in a meeting. Without a route, or when it fails,
+  # nothing is said while other people are in the call.
+  chat.meeting:
+    - {provider: local, model: your-local-model, timeout: 45}
+  # Stands in when the proactive engine's own model does not answer.
+  proactive.backup:
+    - {provider: local, model: your-local-model, temperature: 0.3, timeout: 170}

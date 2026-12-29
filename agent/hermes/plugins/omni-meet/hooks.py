@@ -1,4 +1,4 @@
-"""Prism's speaker-review hooks, over loopback (speaker-review contract).
+"""Prism's hooks, over loopback: speaker reviews (speaker-review contract) and the Omni voice (voice.py).
 
 The same approach as omni-bridge's ``_post``: ``OMNI_GATEWAY_URL`` (default ``http://127.0.0.1:8787``) must
 be a plain-http loopback origin and ``OMNI_SERVICE_TOKEN`` (>= 16 characters) is sent only in the
@@ -57,7 +57,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def call(method: str, path: str, body: Any = None, timeout: float = GET_TIMEOUT_S) -> Tuple[int, Optional[Dict[str, Any]]]:
     base, tok = gateway(), token()
     if not base or not tok:
-        logger.warning("omni-meet: speaker reviews need OMNI_SERVICE_TOKEN and a loopback OMNI_GATEWAY_URL")
+        logger.warning("omni-meet: Prism hooks need OMNI_SERVICE_TOKEN and a loopback OMNI_GATEWAY_URL")
         return 0, None
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -75,15 +75,56 @@ def call(method: str, path: str, body: Any = None, timeout: float = GET_TIMEOUT_
         except Exception:  # noqa: BLE001
             raw = b""
     except Exception as e:  # noqa: BLE001 — refused, timed out, reset: all "not reachable"
-        logger.warning("omni-meet: %s %s not reachable (%s)", method, BASE_PATH, type(e).__name__)
+        logger.warning("omni-meet: %s %s not reachable (%s)", method, path.split("?")[0][:60], type(e).__name__)
         return 0, None
     try:
         parsed = json.loads(raw.decode("utf-8")) if raw else None
     except Exception:  # noqa: BLE001
         parsed = None
     if status >= 400:
-        logger.warning("omni-meet: %s %s answered %d", method, BASE_PATH, status)
+        logger.warning("omni-meet: %s %s answered %d", method, path.split("?")[0][:60], status)
     return status, parsed if isinstance(parsed, dict) else None
+
+
+VOICE_PATH = "/api/omni/hooks/voice"
+VOICE_SYNTHESIS_PATH = "/api/omni/hooks/voice/synthesis"
+#: Connect + response headers of one synthesis (Prism's own deadline for the whole request is 30 s),
+#: and the longest wait for the next piece of audio once it is streaming.
+VOICE_OPEN_TIMEOUT_S = 12.0
+
+
+def voice_setting() -> Tuple[int, Optional[Dict[str, Any]]]:
+    """``{omniVoice, engines}``: the owner's Omni voice, its fallback chain and each engine's limits."""
+    return call("GET", VOICE_PATH, None, GET_TIMEOUT_S)
+
+
+def open_voice(engine_id: str, voice_id: str, text: str, timeout: float = VOICE_OPEN_TIMEOUT_S):
+    """Ask Prism for one passage of speech. Returns ``(status, response)``: on 200 the OPEN response
+    (the caller reads the audio from it and closes it); otherwise ``(status, None)``, status 0 = not
+    configured or not reachable. The text goes to loopback only and is never logged."""
+    base, tok = gateway(), token()
+    if not base or not tok:
+        return 0, None
+    data = json.dumps({"engineID": engine_id, "voiceID": voice_id, "text": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base + VOICE_SYNTHESIS_PATH, data=data, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok, "User-Agent": "omni-meet/1.0"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        res = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return e.code, None
+    except Exception as e:  # noqa: BLE001
+        logger.warning("omni-meet: POST %s not reachable (%s)", VOICE_SYNTHESIS_PATH, type(e).__name__)
+        return 0, None
+    if res.status != 200:
+        res.close()
+        return res.status, None
+    return 200, res
 
 
 def review_id_ok(review_id: Any) -> bool:

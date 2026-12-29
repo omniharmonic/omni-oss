@@ -142,13 +142,17 @@ def run_checks(client, state_db_path, prism, now):
     checks = [_note(client, "weave", "vault/agent/reports/%s-nightly-vault-weave" % day),
               _note(client, "insight", "vault/agent/insights/%s" % day)]
     try:
-        db = sqlite3.connect("file:%s?mode=ro" % state_db_path, uri=True)
+        # mode=rw, not mode=ro: the state DB is in WAL mode, and a read-only connection cannot recreate the
+        # -wal/-shm files once the daytime writers have closed it ("unable to open database file", every night
+        # from 2026-11-13). query_only refuses every write; mode=rw never creates a missing file.
+        db = sqlite3.connect("file:%s?mode=rw" % state_db_path, uri=True, timeout=10)
         try:
+            db.execute("PRAGMA query_only=ON")
             checks += [_tweet(db, day), _spread(db, day), _failures(db, now), _holds(db, now)]
         finally:
             db.close()
     except sqlite3.Error as e:
-        detail = "state db unreadable (%s)" % type(e).__name__
+        detail = "state db unreadable (%s: %s)" % (type(e).__name__, e)
         checks += [Check(name, False, detail) for name in ("tweet", "proactive-spread", "proactive-failures", "holds")
                    if name not in {c.name for c in checks}]
     checks.append(_pushes(prism))

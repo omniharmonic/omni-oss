@@ -159,6 +159,8 @@ def _main():
         print(json.dumps({'wakeAgent': False, 'queued': queued, 'mode': 'shadow', 'sources': [dict(r) for r in state.db.execute('SELECT name,health,checked FROM sources')]})); return
     if not args.hermes_path or not args.model: parser.error('--reason requires configured --hermes-path and --model')
     reasoner = HermesReasoner(args.hermes_path, args.model, args.provider, args.base_url, hermes_python=args.hermes_python)
+    from .backup import BackupReasoner
+    reasoner = BackupReasoner(reasoner)
     context_health = 'provided' if args.context else 'unavailable'
     context = args.context.read_text() if args.context else ''
     if (args.reconcile or args.routine) and not args.context:

@@ -23,6 +23,18 @@ class Detectors(unittest.TestCase):
   self.assertEqual([x['active'] for x in out],[True,True,False])
   self.assertTrue(all(x['kind']=='unprocessed' for x in out[:2]))
   self.assertIn('scheduling',out[0]['content'].lower())
+ def test_what_triage_marked_is_checked_before_newer_ordinary_chats(self):
+  import tempfile
+  from proactive_intelligence.state import State
+  def mail(id,at,*tags):
+   return NoteIndex(id=id,updated_at=at,tags=list(tags),metadata={'type':'email','sender':id+'@example.com','subject':id})
+  rows=[mail('plain','2026-10-11T17:30:00Z'),mail('marked','2026-10-11T15:00:00Z','action-required'),mail('urgent','2026-10-11T14:00:00Z','urgent')]
+  events=select(rows,NOW,score=lambda n:.8)
+  with tempfile.TemporaryDirectory() as d:
+   state=State(Path(d)/'s.sqlite3')
+   state.ingest('mail','1',events,now=NOW,coalesce_ms=0)
+   _,picked=state.reserve(NOW)
+  self.assertEqual([e['id'] for e in picked],['urgent','marked','plain'])
  def test_done_and_guessed_deadline_inactive(self):
   rows=[note('a','task',status='done',due='2026-10-11',deadline_source='stated'),note('b','task',due='2026-10-11',deadline_source='guessed'),note('c','task',due='2026-10-11',deadline_source='owner')]
   self.assertEqual([x['active'] for x in select(rows,NOW)],[False,False,True])

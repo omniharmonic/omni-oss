@@ -30,3 +30,31 @@ Commands (`venv/bin/python scripts/omni_cli.py …` in the Omni repo):
 
 Never create or edit `promise` notes directly, and never tag a promise
 `task` — routing lives in ledger.py so it happens exactly once.
+
+## Reconcile promise and task records
+
+Before surfacing or changing a commitment, group records with the same owner,
+deliverable, and deadline. Treat an obvious transcription variant in an audience
+or label as the same obligation only when explicit record linkage and the matching
+owner, deliverable, and deadline corroborate it; the linkage prevents a plausible
+wording correction from collapsing distinct work. Do not merge commitments merely
+because their labels or subject matter are similar: different deadlines or
+materially different output language may represent a revision, a later stage, or
+a separate obligation. Unless supplied evidence establishes supersession or
+continuation, reconcile them separately while noting the possible relationship. When a tracked promise has a
+supplied ledger-created task, make the task the single actionable record and treat
+the promise as cited evidence; never create a second task for the same obligation. A passed deadline
+or calendar checkpoint does not prove completion, so verify the artifact, thread,
+or current task state before marking it done. Keep completion, deferral, and drop
+as distinct choices against the existing task.
+
+Classify overdue commitments by whether useful action survives the deadline.
+Ignore one-time attendance and meeting-specific preparation after the event unless
+the evidence contains a current follow-up or unfinished deliverable. For stale
+outputs that could still matter, surface reconciliation rather than assuming they
+remain urgent: recommend verifying completion first, then offer resume and drop as
+distinct choices. For stale commitments involving a payment, transfer, or other
+financial action, reconcile against current records before offering execution;
+an old transcript establishes the promise, not the transaction's present status
+or authorization. Do not claim the recipient is still waiting without current
+evidence.

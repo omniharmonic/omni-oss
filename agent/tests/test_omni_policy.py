@@ -86,6 +86,8 @@ CASES = {
     "send.keep-share": ("gog keep notes share N1 --email x@example.com", "gog keep notes list"),
     "send.hermes-cli": ("hermes send --to telegram:42 hello", "hermes cron list"),
     "send.applescript": ("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"x\"'", "osascript -e 'display notification \"done\"'"),
+    "send.imessage": ("imsg send --to +15555550142 'hello'", "imsg chats --limit 5 --json"),
+    "send.imessage-api": ("curl -s -X POST http://127.0.0.1:1235/api/v1/message/text -d '{}'", "curl -s http://127.0.0.1:8787/health"),
     "send.shortcuts": ("shortcuts run 'Send Message'", "shortcuts list"),
     "send.google-api-text": ("python3 -m google_api gmail send --to a@example.com --subject s --body b", "python3 -m google_api gmail search is:unread"),
     "send.google-api": ("python3 ~/.hermes/skills/productivity/google-workspace/scripts/google_api.py gmail send --to a@example.com --subject s --body b",
@@ -128,6 +130,8 @@ CASES = {
     "read.gh": ("gh pr list --repo example/prism", "gh pr create --title x"),
     "read.git-fetch": ("git fetch origin", "git fetch https://example.com/x.git"),
     # 5. approvals
+    "money.purchase": ("agent-browser --session pay-shop --profile %s/.browser-profiles/pay-shop open https://example.com" % WS,
+                       "agent-browser --profile %s/.browser-profiles/work open https://example.com" % WS),
     "sys.browser": ("agent-browser open https://example.com", "agent-browser --cdp 9222 snapshot"),
     "net.program": ("curl -s http://127.0.0.1:8787/health", "openssl dgst -sha256 notes.md"),
     "net.git-remote": ("git push origin main", "git status"),
@@ -168,10 +172,12 @@ TOOL_CASES = {
     "meet.upstream": (("meet_say", {"text": "hello"}), ("meet_status", {})),
     "meet.attend": (("omni_meet_attend", {"event_id": "abc123"}), ("omni_meet_status", {})),
     "meet.speak": (("omni_meet_allow_speech", {"event_id": "abc123"}), ("omni_meet_transcript", {"meeting": "abc123"})),
-    "meet.say": (("omni_meet_say", {"text": "The owner will follow up."}), ("omni_meet_cancel", {"meeting": "abc123"})),
+    "meet.chat": (("omni_meet_allow_chat", {"meeting": "abc123"}), ("omni_meet_cancel", {"meeting": "abc123", "scope": "chat"})),
+    "meet.say": (("omni_meet_say", {"text": "the owner will follow up."}), ("omni_meet_cancel", {"meeting": "abc123"})),
     "mcp.outward": (("mcp__parachute__send_email", {"to": "a@example.com"}), ("mcp__parachute__query_notes", {"tag": "task"})),
     "mcp.destructive": (("mcp__parachute__delete_note", {"id": "n1"}), ("mcp__parachute__update_note", {"id": "n1"})),
     "mcp.untrusted-write": (("mcp__clickup__create_task_comment", {"comment_text": "x"}), ("mcp__clickup__create_task", {"name": "x"})),
+    "mcp.vault-keys": (("mcp__parachute__manage-keys", {"action": "new"}), ("mcp__parachute__manage-types", {"action": "list"})),
 }
 
 
@@ -193,13 +199,14 @@ class Base(unittest.TestCase):
 
 
 class MeetingDoors(Base):
-    """Owner decision 2026-11-12: attending and speaking in meetings are each approved in the Omni app.
-    On an Omni turn the doors ask (an approved action may grant them); on every other surface they are
-    refused, because there is no card there. Hermes' own meet tools never run anywhere."""
+    """Owner decision 2026-11-12: attending and speaking in meetings are each approved in the Omni app
+    (2026-12-07: so are replies in the meeting chat). On an Omni turn the doors ask (an approved action
+    may grant them); on every other surface they are refused, because there is no card there. Hermes'
+    own meet tools never run anywhere."""
 
     def test_omni_turn_doors_ask_and_are_grantable(self):
         for tool, rule in (("omni_meet_attend", "meet.attend"), ("omni_meet_allow_speech", "meet.speak"),
-                           ("omni_meet_say", "meet.say")):
+                           ("omni_meet_allow_chat", "meet.chat"), ("omni_meet_say", "meet.say")):
             d = policy.decide(tool, {"event_id": "e1", "text": "x"}, WS)
             self.assertEqual((d.rule, d.action), (rule, policy.APPROVE), tool)
             self.assertIn(rule, table.grantable(), rule)
@@ -210,8 +217,14 @@ class MeetingDoors(Base):
             self.assertIsNotNone(policy.decide_outward(tool, {"url": "https://meet.google.com/abc-defg-hij"}, WS))
         self.assertNotIn("meet.upstream", table.grantable())
 
+    def test_chat_replies_are_a_grant_of_their_own(self):
+        self.assertNotEqual(policy.decide("omni_meet_allow_chat", {"meeting": "e1"}, WS).rule,
+                            policy.decide("omni_meet_allow_speech", {"meeting": "e1"}, WS).rule)
+        self.assertIn("omni_meet_allow_chat", table.MEET_DOOR_TOOLS)
+        self.assertEqual(policy.decide("omni_meet_cancel", {"meeting": "e1", "scope": "chat"}, WS).action, policy.ALLOW)
+
     def test_off_omni_doors_refused_reads_free(self):
-        for tool in ("omni_meet_attend", "omni_meet_allow_speech", "omni_meet_say"):
+        for tool in ("omni_meet_attend", "omni_meet_allow_speech", "omni_meet_allow_chat", "omni_meet_say"):
             d = policy.decide_outward(tool, {"event_id": "e1"}, WS)
             self.assertIsNotNone(d, tool)
             self.assertEqual(d.action, policy.BLOCK, tool)
@@ -587,6 +600,18 @@ class RoutingTest(Base):
         self.assertEqual(policy.decide("mcp__parachute__delete_note", {}, WS).rule, "mcp.destructive")
         self.assertEqual(policy.decide("mcp__parachute__merge_tags", {}, WS).rule, "mcp.destructive")
 
+    def test_vault_keys_are_never_managed_from_a_turn(self):
+        # Scope plan M0: who holds which vault key decides which model reads what.
+        for t in ("manage-keys", "manage_keys", "manage-token", "manage_token", "mint-token", "mint_key"):
+            d = policy.decide("mcp__parachute__" + t, {}, WS)
+            self.assertEqual((d.action, d.rule), (policy.BLOCK, "mcp.vault-keys"), t)
+        with patch.dict(os.environ, {"OMNI_BRIDGE_AUTONOMY": "internal"}):
+            self.assertEqual(policy.decide("mcp__parachute__manage-keys", {}, WS).action, policy.BLOCK)
+        for t in ("manage-types", "update-vault", "promote-tag", "migrate-field"):
+            self.assertEqual(policy.decide("mcp__parachute__" + t, {}, WS).rule, "mcp.destructive", t)
+        # Other servers' credential tools that are not vault keys keep their rule.
+        self.assertEqual(policy.decide("mcp__neon__revoke_credential", {}, WS).rule, "mcp.destructive")
+
     def test_a_credentials_value_never_rides_out(self):
         with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as f:
             f.write("SOME_API_TOKEN=tok-0123456789abcdefXYZ\nPLAIN=/usr/bin\n")
@@ -932,6 +957,18 @@ class PathsTest(Base):
         for p in ("~/notes/a.md", "/x/.env.example", REPO + "/scripts/omni_cli.py", "" + HH + "/skills/x/SKILL.md", "/x/environment.md", "/x/tokens.md", "~/.zshrc", "/x/history.md",
                   "/x/bash_history_notes.txt"):
             self.assertFalse(paths.is_secret(paths.real(p)), p)
+
+    def test_parachute_09_backups_are_secret(self):
+        """Parachute 0.9 backs the home up into ~/.parachute-backups (hub.db holds the signing keys).
+        It sits beside ~/.parachute, not inside it, so it needs its own entry (scope plan M3, A6)."""
+        backups = paths.real("~/.parachute-backups")
+        self.assertIn(backups, paths.secret_dirs())
+        for p in ("~/.parachute-backups/snapshots/2026-12-20T10-00-00.000Z/home/hub.db",
+                  "~/.parachute-backups/snapshots/2026-12-20T10-00-00.000Z/home/vault/data/default/vault.db",
+                  "~/.parachute-backups/last-backup.json"):
+            self.assertTrue(paths.is_secret(paths.real(p)), p)
+        self.assertFalse(paths.is_secret(paths.real("~/notes/parachute-backups-howto.md")))
+        self.assertIn('(subpath "%s")' % backups, sandbox.profile("contained"))
 
     def test_public_ca_bundles_and_library_cookie_modules_are_not_secrets(self):
         """Work unblock 1: HTTPS from the shell (curl, git, pip, brew, requests) needs the public CA
@@ -2777,6 +2814,24 @@ class SkillRepoTest(Base):
             self.assertEqual((omni.action, omni.rule), (policy.BLOCK, "self.skill-repo"), args)
             self.assertIsNotNone(outward, args)
             self.assertEqual(outward.rule, "self.skill-repo", args)
+        # Hermes v0.23's one advertised shape: `{"operations": [...]}`, no top-level name. The guard read only a
+        # top-level name, so from 2026-11-12 every such call looked like "no skill" and background reviews patched
+        # repo skills in place in the production checkout (24 edits by 2026-12-08).
+        patch_op = {"action": "patch", "name": "omni-scheduling", "old_string": "a", "new_string": "b"}
+        local_op = {"action": "patch", "name": "lessons", "old_string": "a", "new_string": "b"}
+        for args in ({"operations": [patch_op]},
+                     {"operations": json.dumps([patch_op])},
+                     {"operations": [local_op, patch_op]},
+                     {"operations": [dict(local_op, name="linked")]},
+                     {"name": "omni-scheduling", "operations": [{"action": "patch", "old_string": "a", "new_string": "b"}]},
+                     {"operations": [{"action": "delete", "name": "omni-scheduling"}]},
+                     {"operations": "not json"}, {"operations": [7]}):
+            omni, outward = self.both(args)
+            self.assertEqual((omni.action, omni.rule), (policy.BLOCK, "self.skill-repo"), args)
+            self.assertIsNotNone(outward, args)
+            self.assertEqual(outward.rule, "self.skill-repo", args)
+        d = policy.decide("tool_call", {"name": "skill_manage", "arguments": json.dumps({"operations": [patch_op]})}, WS)
+        self.assertEqual(d.rule, "self.skill-repo")
         # a tool_call bridge to it is judged the same
         d = policy.decide("tool_call", {"name": "skill_manage", "arguments": json.dumps({"action": "delete", "name": "omni-scheduling"})}, WS)
         self.assertEqual(d.rule, "self.skill-repo")
@@ -2787,7 +2842,10 @@ class SkillRepoTest(Base):
                      {"action": "create", "name": "new-one", "category": "productivity", "content": "x"},
                      {"action": "patch", "name": "lessons", "old_string": "a", "new_string": "b"},
                      {"action": "write_file", "name": "lessons", "file_path": "references/notes.md", "file_content": "x"},
-                     {"action": "patch", "name": "owner-scheduling", "old_string": "a", "new_string": "b"}):
+                     {"action": "patch", "name": "owner-scheduling", "old_string": "a", "new_string": "b"},
+                     {"operations": [{"action": "patch", "name": "lessons", "old_string": "a", "new_string": "b"},
+                                     {"action": "create", "name": "new-two", "content": "x"}]},
+                     {"operations": []}):
             omni, outward = self.both(args)
             self.assertEqual(omni.action, policy.ALLOW, args)
             self.assertIsNone(outward, args)
@@ -2829,7 +2887,7 @@ class SkillRepoTest(Base):
 
 
 class SelfImproveTest(Base):
-    """2026-10-26: Omni fixes itself through its own clone and the ship job (skill omni-self-improve). The
+    """2026-10-26: Omni fixes itself through its own clone and the ship job (applied by the owner). The
     production checkout stays read-only, but every refusal of it now says how to get the change in."""
     def setUp(self):
         super().setUp()
@@ -2861,21 +2919,21 @@ class SelfImproveTest(Base):
                   policy.decide("terminal", {"command": "sed -i '' s/a/b/ " + target}, WS),
                   policy.decide_outward("write_file", {"path": target, "content": "x"}, WS)):
             self.assertEqual((d.action, d.rule), (policy.BLOCK, "self.files"))
-            self.assertIn("omni-self-improve", d.message)
+            self.assertIn("to the owner to apply", d.message)
             self.assertNotIn("tell the owner what you would change", d.message)
 
     def test_hermes_own_settings_stay_the_owners(self):
         d = policy.decide("write_file", {"path": os.path.join(paths.hermes_home(), "SOUL.md"), "content": "x"}, WS)
         self.assertEqual((d.action, d.rule), (policy.BLOCK, "self.files"))
-        self.assertNotIn("omni-self-improve", d.message)
+        self.assertNotIn("to the owner to apply", d.message)
 
     def test_a_repo_skill_refusal_points_at_the_ship(self):
-        self.assertIn("omni-self-improve", policy._skill_repo_block().message)
+        self.assertIn("to the owner to apply", policy._skill_repo_block().message)
 
     def test_a_sandbox_denial_in_the_repo_gets_the_ship_hint_not_the_reader_guide(self):
         bridge = B
         denied = "PermissionError: [Errno 1] Operation not permitted: '%s/scripts/proactive_intelligence/routines.py'" % REPO
-        self.assertIn("omni-self-improve", bridge._hint(denied))
+        self.assertIn("to the owner to apply", bridge._hint(denied))
         self.assertNotIn("Authenticated readers", bridge._hint(denied))
         secret = "cat: %s/.env: Operation not permitted" % REPO
         self.assertIn("Authenticated readers", bridge._hint(secret))

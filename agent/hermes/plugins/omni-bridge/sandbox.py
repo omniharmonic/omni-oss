@@ -206,7 +206,7 @@ def env_names() -> List[str]:
 
 def profile(tier: str, *, network: bool = False, keychain: bool = False,
             read_secrets: Sequence[str] = (), write_anywhere: bool = False,
-            extra_write: Sequence[str] = (), automation: bool = False, browser: bool = False) -> str:
+            extra_write: Sequence[str] = (), automation: bool = False, browser: bool = False, pay: bool = False) -> str:
     """The sandbox profile for one command. Later rules win over earlier ones.
 
     `automation` (an approved command that IS launchctl / osascript / open …)
@@ -287,7 +287,8 @@ def profile(tier: str, *, network: bool = False, keychain: bool = False,
     # Omni's signed-in Chrome is driven over a loopback DevTools port; only Hermes' own browser tools may reach it
     # (they are judged per call), never a shell command in any tier.
     if network or not contained:
-        ports = " ".join('(remote ip "localhost:%d")' % p for p in browser_cdp_ports())
+        # …and so is a running paying browser (money.purchase), to every command but an approved one of its own.
+        ports = " ".join('(remote ip "localhost:%d")' % p for p in browser_cdp_ports() + ([] if pay else paths.pay_browser_ports()))
         if ports:
             lines.append("(deny network-outbound %s)" % ports)
 
@@ -313,6 +314,17 @@ def profile(tier: str, *, network: bool = False, keychain: bool = False,
         # The agent's own profiles keep their cookie / password stores (credential-named files).
         roots = paths.browser_profile_roots()
         lines.append("(allow file-read* file-write* %s)" % _subpaths(roots))
+
+    # ── a browser profile that can pay (guard row money.purchase) ──
+    # `pay-…` profiles and their agent-browser session open only for a browser line the owner approved (pay=True).
+    # For every other command — a signed-out browser's too, whose grant above opens the other profiles — they
+    # cannot be read, written, linked or reached. Their folders cannot be renamed away from under that rule.
+    if not pay:
+        lines.append("(deny file-read* file-write* %s)" % _rx(paths.pay_profile_regex()))
+        lines.append("(deny file-read-data file-write* %s)" % _rx(paths.pay_session_regex()))
+        lines.append("(deny network-outbound %s)" % _rx(paths.pay_session_regex()))     # its daemon's socket
+    lines.append("(deny file-write-unlink %s)" % " ".join(
+        "(literal %s)" % _q(p) for p in list(paths.workspace_roots()) + paths.browser_profile_roots() + [paths.agent_browser_home()]))
 
     # ── the tool that prints from the Keychain ──
     lines.append('(deny process-exec (literal "/usr/bin/security"))')

@@ -7,6 +7,8 @@ and returned as real paths: symlinks and `..` are resolved before any rule looks
 
 from __future__ import annotations
 
+import glob
+import json
 import os
 import re
 import tempfile
@@ -91,12 +93,19 @@ def secret_dirs() -> List[str]:
         # Omni's own signed-in Chrome (launchd com.example.omni-chrome; Hermes' browser.cdp_url).
         h + "/Library/Application Support/Omni Chrome",
         h + "/Library/Application Support/com.apple.TCC",
-        h + "/.pm2", h + "/.parachute", h + "/parachute-backups", h + "/.codex", h + "/.claude/.credentials.json", h + "/.claude.json",
+        # Parachute 0.9 backs the whole home up into ~/.parachute-backups (hub.db: signing keys, password
+        # hashes; every vault.db). Not inside ~/.parachute, so the entry above does not cover it.
+        h + "/.pm2", h + "/.parachute", h + "/parachute-backups", h + "/.parachute-backups", h + "/.codex", h + "/.claude/.credentials.json", h + "/.claude.json",
         h + "/.buzz", h + "/.prism",
+        # The work-only vault keys (scripts/scope_keys.py), one file per consumer.
+        h + "/.omni-work-keys",
         # Messages and Mail stores: other people's words, and a way to read login links (S3/B3).
         h + "/Library/Messages", h + "/Library/Mail",
         hh + "/auth.json", hh + "/config.yaml", hh + "/sessions", hh + "/state.db", hh + "/response_store.db",
         hh + "/pairing", hh + "/platforms", hh + "/gateway.sock", hh + "/cron/executions.db",
+        # Old Hermes homes kept as rollback copies (`~/hermes-backup-2026-12-15/mini-dot-hermes.tgz` holds a whole
+        # earlier ~/.hermes: its .env, state.db and memories). A tarball's members never match a name rule.
+        *glob.glob(h + "/hermes-backup*"), *glob.glob(h + "/.hermes-backup*"),
         # Omni's own signed-in Google session for joining meetings (google_meet storage_state).
         hh + "/workspace/meetings/auth.json",
         # ... and the Chrome profile it was signed in with (omni-meet googleauth: cookies, Keychain-encrypted).
@@ -104,8 +113,33 @@ def secret_dirs() -> List[str]:
         # The repo's state/ is ordinary agent state (work unblock 5): only its credential files are
         # secret — state_secret() / state_secret_regex() — not the whole directory.
     ]
+    out += other_hermes_homes_private(hh)
     out += _split(os.environ.get("OMNI_BRIDGE_SECRET_PATHS", ""))
     return sorted(set(real(p) for p in out))
+
+
+#: What a Hermes home keeps that belongs to that agent alone: its credentials and settings, every
+#: conversation (state.db, sessions), what it remembers, and what its scheduled jobs wrote.
+_HOME_PRIVATE = ("auth.json", "config.yaml", "sessions", "state.db", "response_store.db", "pairing", "platforms",
+                 "gateway.sock", "cron/executions.db", "cron/output", "memories", "logs")
+
+
+def hermes_homes() -> List[str]:
+    """Every Hermes home on this machine: the root (~/.hermes) and each profile under it."""
+    root = real("~/.hermes")
+    return sorted({root, hermes_home(), *(real(p) for p in glob.glob(root + "/profiles/*") if os.path.isdir(p))})
+
+
+def other_hermes_homes_private(current: Optional[str] = None) -> List[str]:
+    """The private parts of every Hermes home except the one this process runs as.
+
+    Profiles (Hermes 1.0) each keep their own conversations, memory and credentials, and the scope
+    split (docs/omni/scope-plan) gives a work profile and a personal profile different vault keys.
+    A turn in one profile must not read another's through the file tools, whichever home
+    HERMES_HOME resolves to. Its own home keeps the narrower rules above (its memories and logs stay
+    readable to it)."""
+    cur = real(current) if current else hermes_home()
+    return [h + "/" + part for h in hermes_homes() if h != cur for part in _HOME_PRIVATE]
 
 
 #: Files under the repo's state/ that hold a credential or an approval record: the Bridge TLS pin
@@ -171,6 +205,8 @@ def is_secret(path: str) -> bool:
             return True
     if state_secret(path):
         return True
+    if is_pay_profile(path):
+        return True                    # a profile that can pay, and its session: only money.purchase opens them
     if _NAME_RE.search(path) and not _EXC_RE.search(path):
         return True
     # Review R5 I-c: inside Hermes' home, ANY file whose name carries `token` or
@@ -214,6 +250,57 @@ def browser_profile_roots() -> List[str]:
     in each workspace. Chrome keeps `Cookies` / `Login Data` there, which the credential name
     patterns otherwise refuse; only a browser run (sandbox.profile(browser=True)) may open them."""
     return [r.rstrip("/") + "/.browser-profiles" for r in workspace_roots()]
+
+
+#: A browser profile that can PAY: `<workspace>/.browser-profiles/pay-<site>` (pay-grubhub). The owner signs in
+#: there himself and it keeps a saved payment method. Only a browser line the owner approved (guard row
+#: money.purchase) may open one; to everything else it is a secret place (is_secret, sandbox.profile(pay=False)).
+#: Its agent-browser session is named `pay-…` too: the daemon's socket and files in ~/.agent-browser.
+PAY_PREFIX = "pay-"
+_PAY_NAME = "[pP][aA][yY]-[^/]*"
+
+
+def pay_profile_regex() -> str:
+    """The pay profiles, as a regex on the real path (the sandbox form; case-insensitive name)."""
+    return "^(%s)/%s(/.*)?$" % ("|".join(_sb_escape(r) for r in browser_profile_roots()), _PAY_NAME)
+
+
+def agent_browser_home() -> str:
+    return real(HOME() + "/.agent-browser")
+
+
+def pay_session_regex() -> str:
+    """agent-browser's files for a `pay-…` session (its socket, pid, stream port), in any namespace."""
+    return "^%s/(.*/)?%s$" % (_sb_escape(agent_browser_home()), _PAY_NAME)
+
+
+def is_pay_profile(path: str) -> bool:
+    """`path` (already real) is a pay profile, something inside one, or a pay session's agent-browser file."""
+    return bool(re.match(pay_profile_regex(), path, re.IGNORECASE) or re.match(pay_session_regex(), path, re.IGNORECASE))
+
+
+def pay_browser_ports() -> List[int]:
+    """Loopback ports a running paying browser listens on: Chrome's DevTools (DevToolsActivePort in a pay
+    profile) and agent-browser's input stream (`pay-….stream`). Either would drive it from any shell."""
+    out: List[int] = []
+    files = []
+    for root in browser_profile_roots():
+        try:
+            files += [os.path.join(root, n, "DevToolsActivePort") for n in os.listdir(root) if n.lower().startswith(PAY_PREFIX)]
+        except OSError:
+            pass
+    base = agent_browser_home()
+    for d in (base, base + "/namespaces/*"):
+        files += glob.glob(d + "/[pP][aA][yY]-*.stream")
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                first = fh.read(64).strip().split("\n")[0].strip()
+        except (OSError, ValueError):
+            continue
+        if first.isdigit() and 0 < int(first) < 65536 and int(first) not in out:
+            out.append(int(first))
+    return out
 
 
 def chrome_crashpad() -> str:
@@ -339,27 +426,103 @@ def mcp_server_names() -> Tuple[str, ...]:
     return names
 
 
+def media_studio_url() -> str:
+    """Media Studio's base URL, as Hermes reaches its MCP server: `OMNI_MEDIA_STUDIO_URL`, else the `url` of
+    `mcp_servers.media-studio` in config.yaml. Raw text (the caller checks it); "" when neither is set or readable."""
+    env = os.environ.get("OMNI_MEDIA_STUDIO_URL", "").strip()
+    if env:
+        return env
+    cfg_path = os.path.join(hermes_home(), "config.yaml")
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    try:
+        import yaml
+        cfg = yaml.safe_load(text)
+        entry = (((cfg or {}).get("mcp_servers") or {}).get("media-studio") or {}) if isinstance(cfg, dict) else {}
+        url = entry.get("url") if isinstance(entry, dict) else None
+        return url.strip() if isinstance(url, str) else ""
+    except ImportError:
+        # No PyYAML: the `url:` line inside a top-level `mcp_servers:` → `media-studio:` block.
+        block = re.search(r"^mcp_servers:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n)*)", text + "\n", re.MULTILINE)
+        server = re.search(r"^([ \t]+)['\"]?media-studio['\"]?:[ \t]*\n((?:\1[ \t]+.*\n|[ \t]*\n)*)",
+                           block.group(1), re.MULTILINE) if block else None
+        url = re.search(r"^[ \t]+url:[ \t]*['\"]?([^'\"\s#]+)", server.group(2), re.MULTILINE) if server else None
+        return url.group(1) if url else ""
+    except Exception:
+        return ""
+
+
 #: Folders Hermes' own skill scan never looks in (agent.skill_utils.EXCLUDED_SKILL_DIRS).
 _SKILL_SCAN_SKIP = frozenset((".git", ".github", ".hub", ".archive", ".venv", "venv", "node_modules", "site-packages",
                               "__pycache__", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache"))
 
 
-def skill_manage_targets(args: dict) -> Tuple[List[str], bool]:
-    """Real paths a skill_manage call would change, and whether they could be determined. `create` lands in the local
-    folder (Hermes refuses a name that exists anywhere); every other action changes the skill Hermes finds by name in
-    ANY skills folder, so every same-named skill counts (conservative: Hermes takes the first, which may be the repo's).
-    A supporting `file_path` is resolved inside each, so a symlink out of a local skill is seen too."""
-    action = str(args.get("action") or "").strip().lower()
-    name = args.get("name")
+def skill_manage_ops(args: dict) -> Optional[List[dict]]:
+    """The operations one skill_manage call carries, each with its own `name`. Since Hermes v0.23 the ONE advertised
+    shape is `{"operations": [{"action", "name", ...}, ...]}` (atomic, several skills per call, no top-level name);
+    the legacy flat shape (`action`, `name`, ... at the top) is still accepted. Hermes lets `operations` override the
+    flat fields and fills a missing op name from the top-level one, so this does the same. None when the shape cannot
+    be read (the caller fails closed); [] for an empty batch, which changes nothing."""
+    if not isinstance(args, dict):
+        return None
+    ops = args.get("operations")
+    if ops is None:
+        return [dict(args)]
+    if isinstance(ops, str):
+        try:
+            ops = json.loads(ops)
+        except ValueError:
+            return None
+    if isinstance(ops, dict):
+        ops = [ops]
+    if not isinstance(ops, list):
+        return None
+    default = args.get("name")
+    out = []
+    for op in ops:
+        if not isinstance(op, dict):
+            return None
+        op = dict(op)
+        if not (isinstance(op.get("name"), str) and op["name"].strip()) and isinstance(default, str) and default.strip():
+            op["name"] = default
+        out.append(op)
+    return out
+
+
+def _frontmatter_name_text(text: str) -> Optional[str]:
+    """The `name:` of a SKILL.md's YAML front matter, from its text."""
+    m = re.match(r"---[ \t]*\r?\n(.*?)\r?\n---", text or "", re.DOTALL)
+    n = re.search(r"^name:[ \t]*['\"]?([^'\"\r\n#]+?)['\"]?[ \t]*$", m.group(1), re.MULTILINE) if m else None
+    return n.group(1).strip() if n else None
+
+
+def _frontmatter_name(skill_md: str) -> Optional[str]:
+    """The `name:` of a SKILL.md's front matter (Hermes resolves a skill by it as a last resort)."""
+    try:
+        with open(skill_md, encoding="utf-8", errors="replace") as f:
+            return _frontmatter_name_text(f.read(4096))
+    except OSError:
+        return None
+
+
+def _op_targets(op: dict, dirs: List[str], complete: bool) -> Tuple[List[str], bool]:
+    """Real paths one operation would change (see skill_manage_targets)."""
+    action = str(op.get("action") or "").strip().lower()
+    name = op.get("name")
     if not isinstance(name, str) or not name.strip():
-        return [], True
+        return [], True                     # Hermes refuses an op without a name: it changes nothing
     name = name.strip()
-    dirs, complete = skill_dirs()
     if action == "create":
-        category = args.get("category")
+        category = op.get("category")
         base = os.path.join(dirs[0], str(category)) if isinstance(category, str) and category.strip() else dirs[0]
         found = [os.path.join(base, name)]
     else:
+        # Hermes finds a skill by its folder name, by `category/name` under the local folder, and as a last resort by
+        # the front matter's `name:`. Every match counts (conservative: Hermes takes the first).
+        leaf = os.path.basename(name.replace("\\", "/").rstrip("/"))
         found, seen, budget = [], set(), [20000]
         for d in dirs:
             if not os.path.isdir(d):
@@ -368,7 +531,9 @@ def skill_manage_targets(args: dict) -> Tuple[List[str], bool]:
                 budget[0] -= 1
                 if budget[0] < 0:
                     return [], False                # a tree too large to judge
-                if os.path.basename(root) == name and "SKILL.md" in files:
+                if "SKILL.md" in files and (os.path.basename(root) in (name, leaf) or
+                                            os.path.relpath(root, d).replace(os.sep, "/") == name or
+                                            _frontmatter_name(os.path.join(root, "SKILL.md")) == name):
                     found.append(root)
                 key = real(root)
                 if key in seen:                     # reached again through a link: a cycle, or already walked
@@ -376,14 +541,44 @@ def skill_manage_targets(args: dict) -> Tuple[List[str], bool]:
                     continue
                 seen.add(key)
                 subdirs[:] = [x for x in subdirs if x not in _SKILL_SCAN_SKIP]
+        try:                                        # and Hermes' own answer, when it is importable (the gateway)
+            from tools.skill_manager_tool import _find_skill
+            hit = _find_skill(name)
+            if hit and hit.get("path"):
+                found.append(str(hit["path"]))
+        except Exception:
+            pass
         if not found and not complete:
             return [], False  # Hermes may find it in an external folder this guard could not list
-    fp = args.get("file_path")
+    fp = op.get("file_path")
     out = []
     for f in found:
         out.append(real(f))
         if isinstance(fp, str) and fp.strip():
             out.append(real(os.path.join(f, fp)))
+    return out, True
+
+
+def skill_manage_targets(args: dict) -> Tuple[List[str], bool]:
+    """Real paths a skill_manage call would change, and whether they could be determined — over EVERY operation of
+    the call (skill_manage_ops). `create` lands in the local folder (Hermes refuses a name that exists anywhere);
+    every other action changes the skill Hermes finds by name in ANY skills folder, so every same-named skill counts
+    (conservative: Hermes takes the first, which may be the repo's). A supporting `file_path` is resolved inside
+    each, so a symlink out of a local skill is seen too.
+
+    2026-11-12 → 2026-12-08: this read only a top-level `name`. Hermes v0.23 sends `{"operations": [...]}` with no
+    top-level name, so every call looked like "no skill at all" and Hermes' background review patched repo skills
+    in place in the production checkout (24 edits; `deploy.sh` then refused the dirty checkout)."""
+    ops = skill_manage_ops(args if isinstance(args, dict) else {})
+    if ops is None:
+        return [], False
+    dirs, complete = skill_dirs()
+    out: List[str] = []
+    for op in ops:
+        targets, known = _op_targets(op, dirs, complete)
+        if not known:
+            return [], False
+        out.extend(t for t in targets if t not in out)
     return out, True
 
 

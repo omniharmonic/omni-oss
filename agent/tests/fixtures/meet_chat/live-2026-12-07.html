@@ -1,0 +1,47 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Meet (reconstruction, 2026-12-07)</title></head>
+<body>
+<div class="toolbar">
+  <button aria-label="Leave call">Leave</button>
+  <button aria-label="Turn on captions" aria-pressed="true">CC</button>
+  <button aria-label="Chat with everyone" aria-pressed="true">Chat</button>
+  <button aria-label="People" >2</button>
+</div>
+<aside role="complementary" aria-label="In-call messages">
+  <div aria-live="polite" data-test-list>
+    <div class="group">
+      <div class="hdr"><span class="poVWob">Test Owner</span><span class="t">11:52 PM</span></div>
+      <div data-message-id="spaces/TEST/messages/1"><div jsname="dTKtvb">@omni can you see this message</div></div>
+      <div data-message-id="spaces/TEST/messages/2"><div jsname="dTKtvb">and this second one</div></div>
+    </div>
+    <div class="group">
+      <div class="hdr"><span class="poVWob">Guest Person</span><span class="t">11:53 PM</span></div>
+      <div data-message-id="spaces/TEST/messages/3"><div jsname="dTKtvb">hello from a guest</div></div>
+    </div>
+  </div>
+  <div class="compose">
+    <textarea aria-label="Send a message to everyone" placeholder="Send a message" maxlength="4000" data-test-box></textarea>
+    <button aria-label="Send a message" data-test-send>Send</button>
+  </div>
+</aside>
+
+<script>
+  const box = document.querySelector('[data-test-box]');
+  const list = document.querySelector('[data-test-list]');
+  let n = 100;
+  function post() {
+    const text = (box.value !== undefined ? box.value : box.innerText).trim();
+    if (!text) return;
+    const group = document.createElement('div');
+    group.innerHTML = '<div class="hdr"><span class="poVWob">You</span><span class="t">now</span></div>' +
+      '<div data-message-id="spaces/TEST/messages/' + (++n) + '"><div jsname="dTKtvb"></div></div>';
+    group.querySelector('[data-message-id] > div').textContent = text;
+    list.appendChild(group);
+    if (box.value !== undefined) box.value = ''; else box.innerText = '';
+    window.__sent = (window.__sent || []).concat([text]);
+  }
+  box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && true) { e.preventDefault(); post(); } });
+  const send = document.querySelector('[data-test-send]');
+  if (send) send.addEventListener('click', post);
+</script>
+</body></html>

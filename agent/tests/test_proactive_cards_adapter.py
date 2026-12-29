@@ -627,10 +627,13 @@ class LearningApiTests(unittest.TestCase):
         old = _t.ModuleType('agent.tool_executor')
         new = _t.ModuleType('agent.inline_tool_executors')
         sources = {old: 'from agent.inline_tool_executors import _memory\n', new: 'store=agent._memory_store,\n'}
-        with mock.patch('importlib.import_module', side_effect=lambda n: {'agent.tool_executor': old, 'agent.inline_tool_executors': new}[n]), \
-                mock.patch('inspect.getsource', side_effect=lambda m: sources[m]):
+        # Patch via the module objects, not dotted strings: on Python 3.11+ mock.patch('inspect.getsource') resolves
+        # its target with importlib.import_module('inspect'), which would hit the patched lookup table (KeyError).
+        import importlib, inspect
+        with mock.patch.object(importlib, 'import_module', side_effect=lambda n: {'agent.tool_executor': old, 'agent.inline_tool_executors': new}[n]), \
+                mock.patch.object(inspect, 'getsource', side_effect=lambda m: sources[m]):
             self.assertIn('store=agent._memory_store', hermes_adapter._memory_dispatch_source())
-        with mock.patch('importlib.import_module', side_effect=ImportError):
+        with mock.patch.object(importlib, 'import_module', side_effect=ImportError):
             with self.assertRaises(ImportError):
                 hermes_adapter._memory_dispatch_source()
 

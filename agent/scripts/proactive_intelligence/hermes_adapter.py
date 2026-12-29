@@ -61,6 +61,10 @@ class ToolPolicyError(RuntimeError):
     """The understanding step was offered or called something outside its bounds. Fails the run."""
 
 
+class ModelCallError(RuntimeError):
+    """The provider did not answer (retired model, sign-in, quota). Hermes' own reason name only, never its text."""
+
+
 class MemoryGuardError(RuntimeError):
     """Hermes' memory or skill API is not the one the learning audit and skill guard know. Cards mode refuses to run."""
 
@@ -379,6 +383,8 @@ def _discover_vault_tools(settings, discover=None, seconds=None):
     in a daemon thread bounded by MCP_DISCOVERY_SECONDS: slow or failing discovery only means a run
     without vault tools (counted), never a stalled or failed run. Returns True when discovery finished."""
     import threading
+    # These two imports have failed since Hermes 0.23 (2026-11-13). Left so on purpose until the work-only key is live:
+    # config/scope-move.yaml, go_live `engine-lookups`.
     if discover is None:
         def discover():
             from contextlib import nullcontext
@@ -572,6 +578,9 @@ def _worker(connection, packet, settings):
         foreground = dict(learned)
         if cards and violations:
             raise ToolPolicyError('understanding step refused: ' + ','.join(sorted(set(violations))))
+        if result.get('failed'):
+            reason = str(result.get('failure_reason') or 'unknown')
+            raise ModelCallError(reason if reason.replace('_', '').isalnum() and len(reason) <= 60 else 'unknown')
         parsed = extract_json_object(result['final_response'])
         parsed['usage'] = {'inputTokens': getattr(agent, 'session_input_tokens', None), 'outputTokens': getattr(agent, 'session_output_tokens', None), 'cachedTokens': getattr(agent, 'session_cache_read_tokens', None), 'model': settings['model'], 'provider': runtime.get('provider'), 'modelTurnsLimit': ceiling, 'nativeCalls': native_calls[0], 'toolReads': reads[0] if cards else tool_calls[0], 'memory': cards}
         if cards:
@@ -589,7 +598,7 @@ def _worker(connection, packet, settings):
         locations=[Path(frame.filename).name+':'+str(frame.lineno) for frame in frames[-4:]]
         message=type(error).__name__+' at '+','.join(locations)
         # Our own refusal texts carry no source content; keep them for the run record.
-        if isinstance(error, (ToolPolicyError, MemoryGuardError)): message += ': ' + str(error)[:400]
+        if isinstance(error, (ToolPolicyError, MemoryGuardError, ModelCallError)): message += ': ' + str(error)[:400]
         connection.send((False, message))
     finally:
         connection.close()

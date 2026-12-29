@@ -26,6 +26,13 @@ Safety posture — this file exists as much to REFUSE to send as to send:
     an unauthenticated argv token and this repo runs `claude -p` sessions on
     attacker-authored email text, so "only the approval gate passes that flag"
     was a convention, not a guarantee.
+  - Attachments (2026-12-07) are bound by their BYTES, never by a path alone. Each
+    `--attach` value is a JSON object {path, sha256, size, name, mime} written by
+    Prism's executor from the draft the owner approved; the raw values are part of
+    the send-grant digest. The file must sit directly in Prism's draft-attachment
+    store, is read ONCE, and the bytes that were read are hashed, type-checked and
+    attached — any mismatch (other bytes, other size, other type, a path outside
+    the store, a link) refuses the whole send.
   - Markdown is rejected outright. Gmail renders `**bold**` literally, and
     CLAUDE.md forbids it in outgoing mail; a body containing markdown is a
     drafting bug, not something to silently pass through.
@@ -95,6 +102,205 @@ class SendError(RuntimeError):
 
 class ApprovalRequired(SendError):
     """Raised when a send is attempted without explicit approval."""
+
+
+# ---------------------------------------------------------------------------
+# Attachments
+#
+# What the owner approved is a list of files BY CONTENT: sha256, size, the name the
+# recipient sees and the type. Prism snapshots the bytes into its own store when
+# the draft is proposed, shows him those bytes, and hands this script the snapshot
+# path plus the facts. Nothing here trusts the path: the file is opened inside the
+# store only, read once, and the bytes read are what is checked AND what is sent.
+# ---------------------------------------------------------------------------
+
+MAX_ATTACHMENTS = 5
+# Proton refuses a message over 25 MB, and base64 with its line breaks adds 37%:
+# 20 MB of files would be 27 MB on the wire. 18 MB of files is 24.7 MB, which
+# leaves room for the headers and the body.
+MAX_ATTACHMENT_BYTES = 18_000_000
+MAX_ATTACHMENT_NAME = 150
+ATTACHMENT_DIR_KEY = "OMNI_DRAFT_ATTACHMENT_DIR"
+_ATTACH_KEYS = ("path", "sha256", "size", "name", "mime")
+_STORE_NAME = re.compile(r"^da_[A-Za-z0-9_-]{22}\.[a-z0-9]{1,8}$")
+_OOXML = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "word/document.xml",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xl/workbook.xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "ppt/presentation.xml",
+}
+# type -> the extensions its file name may carry. The same list Prism's uploads accept.
+ATTACHMENT_TYPES: dict[str, tuple[str, ...]] = {
+    "application/pdf": ("pdf",),
+    "image/png": ("png",),
+    "image/jpeg": ("jpg", "jpeg"),
+    "image/gif": ("gif",),
+    "image/webp": ("webp",),
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ("docx",),
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ("xlsx",),
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ("pptx",),
+    "text/plain": ("txt",),
+    "text/markdown": ("md", "markdown"),
+    "text/csv": ("csv",),
+    "application/json": ("json",),
+}
+_MARKUP_OPENERS = ("<svg", "<?xml", "<!doctype html", "<html", "<script", "<head", "<body", "<iframe")
+
+
+def attachment_root() -> str:
+    """Prism's draft-attachment store. Like the grant verifier's address, it is not named by an
+    environment variable or an argument: it is `~/omni-draft-attachments`, or the value of
+    OMNI_DRAFT_ATTACHMENT_DIR in this repo's .env. (The `--attach` paths must lie in it; they are
+    also inside the grant's digest, so only the launcher Prism approved can name them at all.)"""
+    raw = None
+    try:
+        for line in (PROJECT_ROOT / ".env").read_text().splitlines():
+            key, sep, val = line.partition("=")
+            if sep and key.strip() == ATTACHMENT_DIR_KEY:
+                raw = val.strip().strip("'\"")
+                break
+    except OSError:
+        raw = None
+    return os.path.realpath(os.path.expanduser(raw or "~/omni-draft-attachments"))
+
+
+def parse_attach_arg(raw: str) -> dict:
+    """One `--attach` value: a JSON object with exactly path, sha256, size, name, mime."""
+    try:
+        v = json.loads(raw)
+    except (TypeError, ValueError):
+        v = None
+    return _check_attach_spec(v)
+
+
+def _check_attach_spec(v: Any) -> dict:
+    if not isinstance(v, dict) or sorted(v) != sorted(_ATTACH_KEYS):
+        raise SendError("Refusing to send: an attachment is not {path, sha256, size, name, mime}.")
+    if not all(isinstance(v[k], str) and v[k] for k in ("path", "sha256", "name", "mime")):
+        raise SendError("Refusing to send: an attachment has an empty or non-text field.")
+    if not isinstance(v["size"], int) or isinstance(v["size"], bool) or v["size"] <= 0:
+        raise SendError("Refusing to send: an attachment has no valid size.")
+    if not re.fullmatch(r"[a-f0-9]{64}", v["sha256"]):
+        raise SendError("Refusing to send: an attachment has no valid sha256.")
+    return v
+
+
+def _attachment_name_problem(name: str, mime: str) -> Optional[str]:
+    if not name or len(name) > MAX_ATTACHMENT_NAME or name != name.strip():
+        return "its name is empty, padded or too long"
+    for ch in name:
+        cp = ord(ch)
+        if cp < 0x20 or 0x7F <= cp < 0xA0 or ch in "/\\" or cp in (0x2028, 0x2029, 0x200E, 0x200F, 0x061C) \
+                or 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069:
+            return "its name holds a control, path or text-direction character"
+    if name.startswith("."):
+        return "its name starts with a dot"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in ATTACHMENT_TYPES.get(mime, ()):
+        return "its name does not end in an extension of its type"
+    return None
+
+
+def _content_is(mime: str, data: bytes) -> bool:
+    """Do the bytes agree with the type? (magic bytes; an Office file's zip directory; plain UTF-8.)"""
+    if mime == "application/pdf":
+        return data[:5] == b"%PDF-"
+    if mime == "image/png":
+        return data[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime == "image/jpeg":
+        return data[:3] == b"\xff\xd8\xff"
+    if mime == "image/gif":
+        return data[:6] in (b"GIF87a", b"GIF89a")
+    if mime == "image/webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if mime in _OOXML:
+        import io
+        import zipfile
+        if data[:4] != b"PK\x03\x04":
+            return False
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = set(z.namelist())
+        except Exception:
+            return False
+        if "[Content_Types].xml" not in names or _OOXML[mime] not in names:
+            return False
+        return not any(n.lower().rsplit("/", 1)[-1] == "vbaproject.bin" for n in names)
+    if mime in ("text/plain", "text/markdown", "text/csv", "application/json"):
+        if b"\x00" in data:
+            return False
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        head = text.lstrip("\ufeff").lstrip(" \t\r\n\f")[:32].lower()
+        return not head.startswith(_MARKUP_OPENERS)
+    return False
+
+
+def load_attachments(specs: Optional[Iterable[dict]], root: Optional[str] = None) -> list[dict]:
+    """Read every approved attachment and prove it is the approved one. Returns
+    [{name, mime, data}] in order; raises SendError naming the first problem.
+
+    Each file is opened by its bare name relative to a descriptor of the store directory,
+    never following a link, and read once. The checks (size, sha256, type) run on the bytes
+    that were read, and those same bytes are returned to be attached: there is no second read.
+    """
+    import stat
+
+    items = list(specs or [])
+    if not items:
+        return []
+    if len(items) > MAX_ATTACHMENTS:
+        raise SendError(f"Refusing to send: {len(items)} attachments; at most {MAX_ATTACHMENTS}.")
+    declared = sum(_check_attach_spec(spec)["size"] for spec in items)
+    if declared > MAX_ATTACHMENT_BYTES:
+        raise SendError(f"Refusing to send: the attachments are {declared} bytes together; "
+                        f"the limit is {MAX_ATTACHMENT_BYTES} (Proton refuses a message over 25 MB).")
+    store = os.path.realpath(root) if root else attachment_root()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(store, os.O_RDONLY | nofollow | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        raise SendError("Refusing to send: the draft-attachment store is missing "
+                        f"({ATTACHMENT_DIR_KEY} in the agent repo's .env must name Prism's).") from None
+    out: list[dict] = []
+    try:
+        for spec in items:
+            label = repr(spec["name"])[:80]
+            if spec["mime"] not in ATTACHMENT_TYPES:
+                raise SendError(f"Refusing to send: attachment {label} has a type that is not allowed.")
+            problem = _attachment_name_problem(spec["name"], spec["mime"])
+            if problem:
+                raise SendError(f"Refusing to send: attachment {label}: {problem}.")
+            path = spec["path"]
+            base = os.path.basename(path)
+            if (not os.path.isabs(path) or "\x00" in path or not _STORE_NAME.match(base)
+                    or os.path.realpath(os.path.dirname(path)) != store):
+                raise SendError(f"Refusing to send: attachment {label} is not a file in the draft-attachment store.")
+            try:
+                fd = os.open(base, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+            except OSError:
+                raise SendError(f"Refusing to send: attachment {label} is missing from the store (or is a link).") from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SendError(f"Refusing to send: attachment {label} is not a regular file.")
+                if st.st_size != spec["size"]:
+                    raise SendError(f"Refusing to send: attachment {label} changed since it was approved (size).")
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    data = f.read(spec["size"] + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if len(data) != spec["size"] or hashlib.sha256(data).hexdigest() != spec["sha256"]:
+                raise SendError(f"Refusing to send: attachment {label} changed since it was approved (sha256).")
+            if not _content_is(spec["mime"], data):
+                raise SendError(f"Refusing to send: attachment {label} is not what its type says.")
+            out.append({"name": spec["name"], "mime": spec["mime"], "data": data})
+    finally:
+        os.close(dfd)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +573,8 @@ MESSAGE_POLICY = _smtp_policy()
 def build_message(to: list[str], subject: str, body: str,
                   cc: Optional[list[str]] = None,
                   in_reply_to: Optional[str] = None,
-                  references: Optional[str | Iterable[str]] = None) -> EmailMessage:
+                  references: Optional[str | Iterable[str]] = None,
+                  attachments: Optional[list[dict]] = None) -> EmailMessage:
     msg = EmailMessage(policy=MESSAGE_POLICY)
     msg["From"] = f"{FROM_NAME} <{ACCOUNT}>"
     msg["To"] = ", ".join(to)
@@ -390,6 +597,12 @@ def build_message(to: list[str], subject: str, body: str,
     # for text/plain. Quoted-printable keeps it legible either way.
     kwargs = {} if text.isascii() else {"cte": "quoted-printable"}
     msg.set_content(text, subtype="plain", charset="utf-8", **kwargs)
+    # Verified attachments only (load_attachments): the text part stays first and the message
+    # becomes multipart/mixed. The email package writes the file name as an RFC 2231 parameter
+    # (percent-encoded when it is not plain ASCII), so a name can never open a new header.
+    for att in attachments or []:
+        maintype, _, subtype = att["mime"].partition("/")
+        msg.add_attachment(att["data"], maintype=maintype, subtype=subtype, filename=att["name"])
     return msg
 
 
@@ -531,7 +744,9 @@ def send_email(to, subject: str, body: str, cc=None,
                approved: bool = False,
                dry_run: bool = False,
                allow_external: bool = False,
-               grant_check: Optional[Callable[[], str]] = None) -> dict:
+               grant_check: Optional[Callable[[], str]] = None,
+               attachments: Optional[Iterable[dict]] = None,
+               attachment_root_dir: Optional[str] = None) -> dict:
     """Compose and (only with approved=True) send mail as the owner.
 
     Returns a dict describing what was composed/sent. Raises SendError for any
@@ -562,8 +777,13 @@ def send_email(to, subject: str, body: str, cc=None,
     assert_allowed_recipients(recipients, allow_external)
     assert_plain_text(body)
 
+    # Read, hash and type-check every attachment NOW, immediately before the message is
+    # built from those same bytes. A mismatch refuses the send (dry-run included).
+    files = load_attachments(attachments, attachment_root_dir)
+
     msg = build_message(to_list, subject, body, cc=cc_list,
-                        in_reply_to=in_reply_to, references=references)
+                        in_reply_to=in_reply_to, references=references,
+                        attachments=files)
     raw = msg.as_string()
 
     result: dict[str, Any] = {
@@ -579,6 +799,10 @@ def send_email(to, subject: str, body: str, cc=None,
         "references": msg.get("References"),
         "bytes": len(raw.encode("utf-8")),
     }
+    if files:
+        result["attachments"] = [
+            {"name": f["name"], "mime": f["mime"], "size": len(f["data"]),
+             "sha256": hashlib.sha256(f["data"]).hexdigest()} for f in files]
 
     if dry_run:
         result["ok"] = True
@@ -634,9 +858,11 @@ def cmd_send(args) -> int:
     raw_body = _read_body(args)
     # Digest of exactly what this invocation was handed (argv + stdin), before any
     # note lookup or normalisation. Prism computed the same from the approved draft.
+    raw_attach = list(getattr(args, "attach", None) or [])
     digest = send_grant.email_digest(
         args.to, args.cc, args.subject, args.reply_to_note,
-        args.in_reply_to, args.references, raw_body)
+        args.in_reply_to, args.references, raw_body, raw_attach)
+    attachments = [parse_attach_arg(a) for a in raw_attach]
     # Same line endings the old text-mode read produced (the wire is CRLF anyway).
     body = raw_body.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -667,11 +893,14 @@ def cmd_send(args) -> int:
         approved=args.approved, dry_run=args.dry_run,
         allow_external=args.allow_external,
         grant_check=lambda: send_grant.require_grant(digest),
+        attachments=attachments,
     )
 
     if args.dry_run:
         print("--- DRY RUN: composed message, nothing sent ---")
-        print(result.pop("raw"))
+        raw_out = result.pop("raw")
+        # With attachments the composed message is megabytes of base64: show the head only.
+        print(raw_out if not result.get("attachments") else raw_out[:4000] + "\n[… attachment data not shown …]")
         print("--- end ---")
         if not args.approved:
             print("(no --approved given; this would have been refused anyway)",
@@ -684,6 +913,8 @@ def cmd_send(args) -> int:
         if result.get("inReplyTo"):
             print(f"  in-reply-to: {result['inReplyTo']}")
             print(f"  references:  {result['references']}")
+        for att in result.get("attachments") or []:
+            print(f"  attached:   {att['name']} ({att['size']} bytes, sha256 {att['sha256'][:16]}…)")
 
     if args.json:
         print(json.dumps({k: v for k, v in result.items() if k != "raw"}, indent=2))
@@ -885,6 +1116,212 @@ def _selftest() -> int:
     check("empty body refused", lambda: raises(
         SendError, lambda: send_email(SELF_ADDRESS, "s", "   \n", dry_run=True)))
 
+    print("\nattachments (temporary files only):")
+    import shutil
+    import tempfile
+
+    store = os.path.realpath(tempfile.mkdtemp(prefix="proton-send-selftest-"))
+    outside = os.path.realpath(tempfile.mkdtemp(prefix="proton-send-outside-"))
+    pdf = b"%PDF-1.7\n" + bytes(range(256)) * 40 + b"\n%%EOF\n"
+
+    def _put(folder: str, stem: str, ext: str, data: bytes) -> str:
+        path = os.path.join(folder, f"da_{stem * 22}.{ext}")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def _spec(path: str, data: bytes, name: str = "Invoice 2026-12.pdf",
+              mime: str = "application/pdf") -> dict:
+        return {"path": path, "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data), "name": name, "mime": mime}
+
+    def _draft(specs, **kw):
+        return send_email(SELF_ADDRESS, "Invoice", "Please find the invoice attached.\n",
+                          dry_run=True, attachments=specs, attachment_root_dir=store, **kw)
+
+    def _parsed(raw: str):
+        import email as _email
+        import email.policy as _pol
+        return _email.message_from_bytes(raw.encode("utf-8"), policy=_pol.SMTP)
+
+    good = _put(store, "A", "pdf", pdf)
+
+    def _round_trip():
+        r = _draft([_spec(good, pdf)], in_reply_to="parent@mail.example",
+                   references=["MYuE" + "x" * 96 + "==@protonmail.internalid"])
+        m = _parsed(r["raw"])
+        parts = list(m.iter_parts())
+        _assert(m.get_content_type() == "multipart/mixed", m.get_content_type())
+        _assert([p.get_content_type() for p in parts] == ["text/plain", "application/pdf"],
+                "text part must come first, then the attachment")
+        _assert(parts[0].get_content().replace("\r\n", "\n") == "Please find the invoice attached.\n",
+                "body changed")
+        _assert(parts[1].get_content_disposition() == "attachment", "not an attachment part")
+        _assert(parts[1].get_filename() == "Invoice 2026-12.pdf", parts[1].get_filename())
+        _assert(parts[1].get_payload(decode=True) == pdf, "attachment bytes did not round-trip")
+        _assert(parts[1]["Content-Transfer-Encoding"] == "base64", "attachment not base64")
+        block = r["raw"].replace("\r\n", "\n").split("References:")[1].split("\nMIME-Version")[0]
+        _assert("=?" not in block.split("\nContent-Type")[0], "References was encoded-word folded")
+        _assert(m["In-Reply-To"] == "<parent@mail.example>", "threading lost with an attachment")
+        _assert(r["attachments"][0]["sha256"] == hashlib.sha256(pdf).hexdigest(), "result names other bytes")
+    check("multipart/mixed parses; text first; bytes round-trip; threading kept", _round_trip)
+
+    def _no_attachment_is_unchanged():
+        plain = send_email(SELF_ADDRESS, "s", "plain body", dry_run=True)
+        empty = send_email(SELF_ADDRESS, "s", "plain body", dry_run=True, attachments=[],
+                           attachment_root_dir=store)
+        for r in (plain, empty):
+            m = _parsed(r["raw"])
+            _assert(not m.is_multipart() and m.get_content_type() == "text/plain",
+                    "a message without attachments must stay a single text/plain part")
+            _assert("attachments" not in r, "no attachments were reported")
+        strip = lambda raw: "\n".join(l for l in raw.splitlines()  # noqa: E731
+                                      if not l.startswith(("Date:", "Message-ID:")))
+        _assert(strip(plain["raw"]) == strip(empty["raw"]), "an empty attachment list changed the message")
+    check("no attachment: the message is the single text/plain it always was", _no_attachment_is_unchanged)
+
+    def _hash_mismatch():
+        spec = _spec(good, pdf)
+        spec["sha256"] = hashlib.sha256(b"other bytes").hexdigest()
+        exc = raises(SendError, lambda: _draft([spec]))
+        _assert("changed since it was approved" in str(exc), str(exc))
+    check("hash mismatch is refused", _hash_mismatch)
+
+    def _swapped_after_approval():
+        path = _put(store, "B", "pdf", pdf)
+        spec = _spec(path, pdf)
+        _assert(_draft([spec])["ok"], "the approved file was refused")
+        swapped = b"%PDF-1.7\n" + bytes(reversed(range(256))) * 40 + b"\n%%EOF\n"
+        _assert(len(swapped) == len(pdf), "test setup: same size, other bytes")
+        with open(path, "wb") as fh:
+            fh.write(swapped)
+        exc = raises(SendError, lambda: _draft([spec]))
+        _assert("sha256" in str(exc), str(exc))
+        with open(path, "wb") as fh:
+            fh.write(pdf + b"x")
+        exc = raises(SendError, lambda: _draft([spec]))
+        _assert("size" in str(exc), str(exc))
+        os.unlink(path)
+        exc = raises(SendError, lambda: _draft([spec]))
+        _assert("missing" in str(exc), str(exc))
+    check("a file swapped, grown or removed after approval is refused", _swapped_after_approval)
+
+    def _outside_store():
+        elsewhere = _put(outside, "C", "pdf", pdf)
+        exc = raises(SendError, lambda: _draft([_spec(elsewhere, pdf)]))
+        _assert("not a file in the draft-attachment store" in str(exc), str(exc))
+        sub = os.path.join(store, "sub")
+        os.makedirs(sub, exist_ok=True)
+        raises(SendError, lambda: _draft([_spec(_put(sub, "D", "pdf", pdf), pdf)]))
+        named = os.path.join(store, "invoice.pdf")
+        with open(named, "wb") as fh:
+            fh.write(pdf)
+        raises(SendError, lambda: _draft([_spec(named, pdf)]))
+        raises(SendError, lambda: _draft([_spec(os.path.join(store, "..", os.path.basename(outside),
+                                                             os.path.basename(elsewhere)), pdf)]))
+        raises(SendError, lambda: _draft([_spec("da_" + "A" * 22 + ".pdf", pdf)]))
+    check("a path outside the store (or not a store file) is refused", _outside_store)
+
+    def _link_refused():
+        target = _put(outside, "E", "pdf", pdf)
+        link = os.path.join(store, "da_" + "F" * 22 + ".pdf")
+        os.symlink(target, link)
+        exc = raises(SendError, lambda: _draft([_spec(link, pdf)]))
+        _assert("link" in str(exc), str(exc))
+    check("a link inside the store is refused", _link_refused)
+
+    def _types():
+        exe = b"MZ" + b"\x00" * 300
+        raises(SendError, lambda: _draft([_spec(_put(store, "G", "pdf", exe), exe)]))
+        raises(SendError, lambda: _draft([_spec(_put(store, "H", "exe", exe), exe, name="setup.exe",
+                                                mime="application/x-msdownload")]))
+        html = b"<html><script>alert(1)</script></html>"
+        raises(SendError, lambda: _draft([_spec(_put(store, "I", "txt", html), html, name="note.txt",
+                                                mime="text/plain")]))
+        raises(SendError, lambda: _draft([_spec(good, pdf, name="invoice.docx")]))
+        raises(SendError, lambda: _draft([_spec(good, pdf, name="invoice")]))
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        r = _draft([_spec(_put(store, "J", "png", png), png, name="chart.png", mime="image/png")])
+        _assert(list(_parsed(r["raw"]).iter_parts())[1].get_content_type() == "image/png", "png not attached as png")
+        csv = "name,amount\nMüller,12\n".encode("utf-8")
+        r = _draft([_spec(_put(store, "K", "csv", csv), csv, name="rows.csv", mime="text/csv")])
+        _assert(list(_parsed(r["raw"]).iter_parts())[1].get_payload(decode=True) == csv, "csv bytes changed")
+    check("a disallowed or disguised type is refused; allowed ones attach", _types)
+
+    def _limits():
+        raises(SendError, lambda: _draft([_spec(good, pdf)] * (MAX_ATTACHMENTS + 1)))
+        big = _spec(good, pdf)
+        big["size"] = MAX_ATTACHMENT_BYTES + 1
+        exc = raises(SendError, lambda: _draft([big]))
+        _assert("limit" in str(exc), str(exc))
+        half = _spec(good, pdf)
+        half["size"] = MAX_ATTACHMENT_BYTES // 2 + 1
+        raises(SendError, lambda: _draft([half, dict(half)]))
+        r = _draft([_spec(good, pdf, name=f"copy {i}.pdf") for i in range(MAX_ATTACHMENTS)])
+        _assert(len(list(_parsed(r["raw"]).iter_parts())) == MAX_ATTACHMENTS + 1, "five files did not attach")
+    check("more than five files, or more than the size cap, is refused", _limits)
+
+    def _names():
+        for name in ('Rechnung "Müller" №7.pdf', "a'b;c=d, e.pdf", 'quote".pdf', "x" * 140 + ".pdf",
+                     "Content-Type: text-html.pdf"):
+            r = _draft([_spec(good, pdf, name=name)])
+            m = _parsed(r["raw"])
+            parts = list(m.iter_parts())
+            _assert(len(parts) == 2 and parts[1].get_filename() == name, f"name did not survive: {name!r}")
+            _assert(parts[1].get_payload(decode=True) == pdf, "bytes changed with an odd name")
+            _assert(m["Bcc"] is None and m["X-Injected"] is None, "a header appeared from a file name")
+            head = r["raw"].split("\r\n\r\n")[0]
+            _assert(all(ord(c) < 128 for c in head), "a raw non-ASCII byte reached the headers")
+        for name in ("evil.pdf\r\nBcc: mallory@example.com", "evil\nX-Injected: 1.pdf", "a\x00b.pdf",
+                     "../../etc/passwd.pdf", "dir\\file.pdf", ".hidden.pdf", "invoice\u202efdp.pdf", " pad.pdf", ""):
+            spec = _spec(good, pdf)
+            spec["name"] = name
+            raises(SendError, lambda spec=spec: _draft([spec]))
+    check("unicode and quotes in a name are encoded; newlines, paths and direction marks are refused", _names)
+
+    def _spec_shape():
+        for bad in ("not json", "[]", json.dumps({"path": good}),
+                    json.dumps({**_spec(good, pdf), "extra": 1}),
+                    json.dumps({**_spec(good, pdf), "size": "12"}),
+                    json.dumps({**_spec(good, pdf), "sha256": "ABC"})):
+            raises(SendError, lambda bad=bad: parse_attach_arg(bad))
+        _assert(parse_attach_arg(json.dumps(_spec(good, pdf)))["path"] == good, "a valid value was refused")
+    check("--attach takes exactly {path, sha256, size, name, mime}", _spec_shape)
+
+    def _digest_binds():
+        base = ([SELF_ADDRESS], None, "Invoice", None, None, None, "body")
+        one = json.dumps(_spec(good, pdf))
+        two = json.dumps(_spec(good, pdf, name="second.pdf"))
+        plain = send_grant.email_digest(*base)
+        _assert(plain == send_grant.email_digest(*base, []), "an empty list changed the digest")
+        seen = {plain, send_grant.email_digest(*base, [one]), send_grant.email_digest(*base, [two]),
+                send_grant.email_digest(*base, [one, two]), send_grant.email_digest(*base, [two, one])}
+        _assert(len(seen) == 5, "added, renamed or reordered attachments must each change the digest")
+        calls: list = []
+        def _grant_for(digest):
+            def check_grant():
+                calls.append(digest)
+                raise send_grant.GrantRefused("digest_mismatch")
+            return check_grant
+        raises(SendError, lambda: send_email(
+            SELF_ADDRESS, "Invoice", "body", approved=True, attachments=[_spec(good, pdf)],
+            attachment_root_dir=store, grant_check=_grant_for(plain)))
+        _assert(calls == [plain], "the grant was not asked")
+    check("the send digest covers the attachments; a refused grant still stops the send", _digest_binds)
+
+    def _checked_before_grant():
+        asked: list = []
+        spec = _spec(good, pdf)
+        spec["sha256"] = "0" * 64
+        raises(SendError, lambda: send_email(
+            SELF_ADDRESS, "Invoice", "body", approved=True, attachments=[spec],
+            attachment_root_dir=store, grant_check=lambda: asked.append(1) or "apr"))
+        _assert(asked == [], "a bad attachment must refuse before the grant is spent")
+    check("a bad attachment refuses before the grant is consumed", _checked_before_grant)
+
+    shutil.rmtree(store, ignore_errors=True)
+    shutil.rmtree(outside, ignore_errors=True)
+
     print("\nbridge SMTP (no auth, no send):")
     try:
         smtp = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
@@ -939,6 +1376,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "Re: subject, and threading headers")
     p_send.add_argument("--in-reply-to", help="override the parent Message-ID")
     p_send.add_argument("--references", help="override the References chain")
+    p_send.add_argument("--attach", action="append", metavar="JSON",
+                        help='one approved attachment: {"path","sha256","size","name","mime"} '
+                             "(repeatable; written by Prism's executor, bound by the send grant)")
     p_send.add_argument("--approved", action="store_true",
                         help="Confirm the draft cleared the approval gate. REQUIRED to send.")
     p_send.add_argument("--dry-run", action="store_true",

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from datetime import datetime, timezone
 
-EXPECTED_BRIDGES=('whatsappbot','telegrambot','discordbot','messengerbot','twitterbot')
+EXPECTED_BRIDGES=('whatsappbot','telegrambot','discordbot','messengerbot','twitterbot','signalbot','slackbot','instagrambot')
 BRIDGE_STATES={'connected','degraded','failed','down','stale','not deployed','unknown'}
 
 def fresh_bridge_health(run=None, clock=None):

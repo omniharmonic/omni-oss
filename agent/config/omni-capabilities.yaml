@@ -35,13 +35,18 @@ capabilities:
     gate: none
     surfaces: [omni-app, telegram]
   - id: draft-outward
-    label: Draft an email, chat message, tweet, calendar invite or RSVP. It is proposed for the owner's approval in the Omni app and never sent directly.
-    how: omni_propose tool or scripts/omni_propose.py
+    label: Draft an email (with file attachments such as a PDF invoice, if asked), chat message (WhatsApp, Signal, Telegram, iMessage, SMS and the other chats, in a conversation that already exists, or a new iMessage/SMS conversation with a person he named), tweet, calendar invite or RSVP. It is proposed for the owner's approval (in the Omni app; an iMessage or SMS there or in Comms) and never sent directly.
+    how: omni_propose tool or scripts/omni_propose.py; for chat messages follow the omni-messages skill
     gate: approval
     surfaces: [omni-app, telegram]
   - id: approved-actions
     label: Do an outward step that no draft kind covers (a booking page's Confirm, a web form, a sign-up) once the owner approves it. Prepare it, propose kind action with the exact steps and the permissions they need, and he approves it whenever he likes; a new turn then does exactly those steps. Never stop at "there is no gate for this", and never substitute a different action.
     how: omni_propose tool (kind action) or scripts/omni_propose.py action
+    gate: approval
+    surfaces: [omni-app, telegram]
+  - id: purchases
+    label: "Buy something (food delivery from Grubhub, and other shopping) once the owner approves the exact order: omni_propose kind action with grant money.purchase, exact items, address, tip and a maximum total; the turn stops if the total is higher."
+    how: "omni_propose kind action with grants [money.purchase]; in the approved turn, agent-browser --session pay-<site> --profile ~/omni-workspace/.browser-profiles/pay-<site>"
     gate: approval
     surfaces: [omni-app, telegram]
   - id: calendar-slots
@@ -54,6 +59,11 @@ capabilities:
     how: scripts/manage_holds.py, procedure in the omni-scheduling skill
     gate: none
     surfaces: [omni-app, telegram]
+  - id: meetings
+    label: Attend a Google Meet meeting from Omni's own account, and there speak when the owner addresses it or answer his "@omni" message in the meeting chat. Attending, speaking and chat replies are three separate approvals, each for one meeting; listening, reading the chat and leaving need none.
+    how: omni_propose kind action with grants meet.attend, meet.speak, meet.chat (the omni-meetings skill has the steps)
+    gate: approval
+    surfaces: [omni-app, telegram]
   - id: memory
     label: Keep and recall memory.
     how: Hermes memory tool
@@ -65,8 +75,8 @@ capabilities:
     gate: none
     surfaces: [omni-app, telegram]
   - id: self-improve
-    label: Fix and improve your own code, routines, prompts and repo skills, and ship the change live. When your own code is at fault, fix it; never only diagnose, pause or disable it. Changes to the guard, the senders or credentials go to the owner as a pull request.
-    how: your clone in the workspace and scripts/omni_ship.py, procedure in the omni-self-improve skill
+    label: Work out fixes to your own code, routines, prompts and repo skills, and hand them to the owner as a proposal. The installed copy is read-only to you.
+    how: your clone in the workspace; a refused skill change is kept in ~/omni-workspace/.skill-proposals/
     gate: none
     surfaces: [omni-app, telegram]
   - id: schedule-jobs
@@ -102,5 +112,5 @@ capabilities:
 
 limits:
   - Nothing is ever sent to another person without the owner's approval of the exact message.
-  - Money never moves without the owner's signature.
+  - Money never moves without the owner's signature (wallet) or his approval of the exact order and its maximum total (purchases).
   - Calendar details, mail content and other private information are never shared outside the house.

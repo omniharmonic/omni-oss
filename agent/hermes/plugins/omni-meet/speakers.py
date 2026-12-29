@@ -98,6 +98,33 @@ def generic_label(label: Any) -> bool:
     return not str(label or "").strip() or bool(_GENERIC_LABEL_RE.match(str(label).strip()))
 
 
+def owner_emails(owner: Dict[str, Any]) -> set:
+    """the owner's addresses: ``owner["email"]`` plus ``owner["emails"]`` (all of :data:`rules.OWNER_EMAILS`)."""
+    out = {clean_email(e) for e in list(owner.get("emails") or []) + [owner.get("email")]}
+    out.discard(None)
+    return out
+
+
+def as_owner(g: Optional[Dict[str, Any]], owner: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A guess that is the owner — any of his addresses, or his full name — as his one identity: his full
+    name and primary address, so Minutes files and labels him as "Alex Morgan", never as a name made
+    from an address ("Synergy"). Anyone else is returned unchanged. A lone first name is left alone: it
+    can be another attendee."""
+    if not g:
+        return g
+    names = owner.get("names") or []
+    full = str(names[0]).strip() if names else ""
+    email = clean_email(g.get("email"))
+    mine = owner_emails(owner)
+    if not full or not (email in mine if email else _norm(g.get("name")) == _norm(full)):
+        return g
+    out = dict(g, name=full)
+    primary = clean_email(owner.get("email"))
+    if primary:
+        out["email"] = primary
+    return out
+
+
 def same_person(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> bool:
     """Two guesses name the same person: same email, same full name, or a lone first name that matches."""
     if not a or not b:
@@ -113,6 +140,35 @@ def same_person(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> boo
     if len(na.split()) == 1 or len(nb.split()) == 1:
         return _first(na) == _first(nb)
     return False
+
+
+#: Where a review candidate came from (Prism validates the same list). The app offers ``owner`` and
+#: ``attendee`` first, as one-tap answers — Minutes' "Calendar invitees first".
+CANDIDATE_SOURCES = ("owner", "attendee", "caption", "voice")
+
+
+def candidate_of(c: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A review candidate: :func:`guess_of` plus its ``source`` when it is one Prism knows."""
+    g = guess_of(c)
+    if g and c.get("source") in CANDIDATE_SOURCES:
+        g["source"] = c["source"]
+    return g
+
+
+def voice_of(vp: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Minutes' remembered-voice match as the review shows it: ``{name, email?, score}`` (cosine
+    similarity, clamped to 0–1). Only the person and the score — never a voice print."""
+    g = guess_of(vp)
+    if not g:
+        return None
+    try:
+        score = float(vp.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if score != score:              # NaN
+        return None
+    g["score"] = round(min(1.0, max(0.0, score)), 3)
+    return g
 
 
 def guess_of(c: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -197,7 +253,8 @@ def attendee_candidates(attendees: Sequence[Dict[str, Any]], owner: Dict[str, An
     owner_email = clean_email(owner.get("email"))
     out = [{"name": (owner.get("names") or ["The owner"])[0], "email": owner_email, "source": "owner",
             "derived": False, "owner": True}]
-    seen = {owner_email} if owner_email else set()
+    # Any of the owner's addresses on the invite is the owner, not a second candidate named from it.
+    seen = owner_emails(owner)
     for a in attendees or []:
         email = clean_email(a.get("email"))
         if not email or email in seen:
@@ -314,6 +371,8 @@ def evidence(cluster: Dict[str, Any], utts: Sequence[Dict[str, Any]], spans: Seq
         linked = link_name(vp["name"], people, owner)
         if linked:
             vp["email"] = linked.get("email")
+    if vp:
+        vp.update(as_owner(vp, owner))
     owner_person = next((p for p in people if p.get("owner")), None)
     owner_evidence = bool((top and top.get("owner")) or (vp and owner_person and same_person(vp, owner_person)))
     try:
@@ -402,20 +461,22 @@ def _assign_row_ids(rows: List[Dict[str, Any]]) -> None:
 
 def candidates(people: Sequence[Dict[str, Any]], caption_people: Sequence[Dict[str, Any]],
                vp_people: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Attendees (The owner first), then caption names, then voiceprint people; one entry per person,
-    at most :data:`MAX_CANDIDATES`. A caption spelling replaces a name made from an address."""
+    """Attendees (the owner first), then caption names, then voiceprint people; one entry per person,
+    at most :data:`MAX_CANDIDATES`, each with its ``source`` (:data:`CANDIDATE_SOURCES`). A caption
+    spelling replaces a name made from an address (the attendee keeps ``source: attendee``)."""
     out: List[Dict[str, Any]] = []
     for p in list(people):
         out.append(dict(p))
-    for p in list(caption_people) + list(vp_people):
+    tagged = [(p, "caption") for p in caption_people] + [(p, "voice") for p in vp_people]
+    for p, source in tagged:
         match = next((o for o in out if same_person(o, p)), None)
         if match is None:
-            out.append({"name": p["name"], "email": clean_email(p.get("email")), "derived": False})
+            out.append({"name": p["name"], "email": clean_email(p.get("email")), "derived": False, "source": source})
         elif match.get("derived") and _norm(p["name"]) != _norm(match["name"]) and match.get("email") == clean_email(p.get("email")):
             match.update(name=p["name"], derived=False)
     seen, result = set(), []
     for o in out:
-        g = guess_of(o)
+        g = candidate_of(o)
         if not g:
             continue
         k = g.get("email") or _norm(g["name"])
@@ -562,11 +623,18 @@ def iso(ts: float) -> str:
 
 
 def review_row(r: Dict[str, Any], clip: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """One row as Prism takes it (``clip``: ``{mime, base64, durationS}`` or None)."""
+    """One row as Prism takes it (``clip``: ``{mime, base64, durationS}`` or None). With Minutes'
+    remembered-voice match the row carries ``voice`` and drops the reason that only said the same."""
+    voice = voice_of(r.get("voiceprint"))
+    reasons = _reasons(r.get("reasons"))
+    if voice:
+        reasons = [x for x in reasons if not x.startswith("Voice matches ")]
     row = {"id": r["id"], "label": r["label"], "seconds": int(r["seconds"]), "kind": r["kind"],
            "confidence": HIGH if r["kind"] == "auto" else r["confidence"], "guess": guess_of(r.get("guess")),
-           "reasons": _reasons(r.get("reasons")), "quote": (r.get("quote") or None) and r["quote"][:QUOTE_CHARS],
+           "reasons": reasons, "quote": (r.get("quote") or None) and r["quote"][:QUOTE_CHARS],
            "hasClip": bool(clip)}
+    if voice:
+        row["voice"] = voice
     if clip:
         row["clip"] = clip
     return row
@@ -598,7 +666,7 @@ def review_body(meeting_key: str, title: str, held_at: float, rows: Sequence[Dic
     return {"meetingKey": meeting_key, "title": (title or "Meeting")[:200], "heldAt": iso(held_at),
             "status": "open" if asks else "done",
             "rows": [review_row(r, clips.get(r["id"])) for r in rows[:MAX_ROWS]],
-            "candidates": [guess_of(c) for c in cands if guess_of(c)][:MAX_CANDIDATES]}
+            "candidates": [candidate_of(c) for c in cands if candidate_of(c)][:MAX_CANDIDATES]}
 
 
 def answer_target(row: Dict[str, Any], answer: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
